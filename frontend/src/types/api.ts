@@ -1,3 +1,49 @@
+export type Dataset = 'market' | 'demo';
+
+export interface V1ErrorPayload {
+  code: string;
+  message: string;
+  fields: Record<string, unknown>;
+}
+
+export interface V1Job<TResult = Record<string, unknown>> {
+  id: string;
+  kind: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  result: TResult | null;
+  error: V1ErrorPayload | null;
+}
+
+export interface CaptureRunV1 {
+  id: string;
+  dataset: Dataset;
+  source_name: string;
+  observed_at: string;
+  covered_keywords: string[];
+  coverage_complete: boolean;
+  status: 'running' | 'succeeded' | 'partial' | 'failed' | 'interrupted';
+  observation_count: number;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface ObservationV1 {
+  id: string;
+  run_id: string;
+  item_id: string;
+  title: string;
+  listing_url: string;
+  dataset: Dataset;
+  source_name: string;
+  seller_id: string | null;
+  price_fen: number | null;
+  want_count: number | null;
+  view_count: number | null;
+  description: string | null;
+  cover_url: string | null;
+  observed_at: string;
+}
+
 export interface ProductObservation {
   id: number;
   run_id: number;

@@ -6,12 +6,12 @@ import csv
 import io
 import json
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from app.adapters.collector_base import NormalizedSample
 from app.api_errors import utc_timestamp
-
 
 MISSING_TOKENS = {"", "null", "none", "nil", "na", "n/a", "-", "—", "未知"}
 
@@ -146,7 +146,7 @@ def normalize_raw_record(
 
     observed_at = parse_optional_str(_pick_raw(raw, "observed_at"))
     if not observed_at:
-        observed_at = fallback_observed_at or datetime.now(timezone.utc).isoformat()
+        observed_at = fallback_observed_at or datetime.now(UTC).isoformat()
 
     source = parse_optional_str(_pick_raw(raw, "source")) or default_source
     is_demo_raw = _pick_raw(raw, "is_demo")
@@ -179,7 +179,7 @@ def parse_csv_bytes(
     reader = csv.DictReader(io.StringIO(text))
     if not reader.fieldnames:
         raise ValueError("CSV 文件为空或缺少表头")
-    fallback_ts = datetime.now(timezone.utc).isoformat()
+    fallback_ts = datetime.now(UTC).isoformat()
     samples: list[NormalizedSample] = []
     for row in reader:
         if not any(str(v or "").strip() for v in row.values()):
@@ -206,7 +206,7 @@ def parse_json_records(
     """Normalize a list of JSON record dicts into NormalizedSample items."""
     if not records:
         raise ValueError("JSON 样本列表为空")
-    fallback_ts = datetime.now(timezone.utc).isoformat()
+    fallback_ts = datetime.now(UTC).isoformat()
     return [
         normalize_raw_record(
             rec,
@@ -264,6 +264,45 @@ def _v1_integer(value: Any, field: str) -> int | None:
     return number
 
 
+def _v1_yuan_to_fen(value: Any) -> int | None:
+    if value is None:
+        return None
+    if type(value) is bool:
+        raise ValueError("price 必须为非负数字")
+    if isinstance(value, str):
+        text = value.strip().replace(",", "").lstrip("¥￥$")
+        if not text or text.lower() in MISSING_TOKENS:
+            return None
+    else:
+        text = str(value)
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("price 必须为非负数字") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("price 必须为非负数字")
+    fen = int((amount * 100).quantize(Decimal(1)))
+    if fen > 2**63 - 1:
+        raise ValueError("price 超出整数范围")
+    return fen
+
+
+def _v1_price_fen(row: dict[str, Any]) -> int | None:
+    raw_fen = row.get("price_fen")
+    if raw_fen is not None and not (isinstance(raw_fen, str) and not raw_fen.strip()):
+        return _v1_integer(raw_fen, "price_fen")
+    if "price" in row:
+        return _v1_yuan_to_fen(row.get("price"))
+    return None
+
+
+def _v1_listing_url(row: dict[str, Any]) -> str | None:
+    raw_url = row.get("listing_url")
+    if raw_url is not None and (not isinstance(raw_url, str) or raw_url.strip()):
+        return _v1_string(raw_url, "listing_url")
+    return _v1_string(row.get("url"), "listing_url")
+
+
 def parse_v1_import(
     content: bytes, *, file_format: str, source: str, is_demo: bool, observed_at: str
 ) -> list[NormalizedSample]:
@@ -288,10 +327,10 @@ def parse_v1_import(
                 raise ValueError("商品行格式无效")
             item_id = _v1_string(row.get("item_id"), "item_id")
             title = _v1_string(row.get("title"), "title")
-            url = _v1_string(row.get("listing_url"), "listing_url")
+            url = _v1_listing_url(row)
             if not item_id or not title or not url:
                 raise ValueError("每条样本必须包含 item_id、title 和 listing_url")
-            price_fen = _v1_integer(row.get("price_fen"), "price_fen")
+            price_fen = _v1_price_fen(row)
             row_observed_at = _v1_string(row.get("observed_at"), "observed_at")
             samples.append(
                 NormalizedSample(
@@ -307,6 +346,7 @@ def parse_v1_import(
                     cover_url=_v1_string(row.get("cover_url"), "cover_url"),
                     source=source,
                     observed_at=utc_timestamp(row_observed_at) if row_observed_at else observed_at,
+                    matched_keywords=parse_keywords(row.get("matched_keywords")),
                     is_demo=is_demo,
                 )
             )

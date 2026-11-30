@@ -3,10 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 
-from fastapi.testclient import TestClient
-
 from app.db import get_connection
 from app.main import create_app
+from fastapi.testclient import TestClient
 
 
 def await_job(client, response, expected="succeeded"):
@@ -55,6 +54,8 @@ def test_v1_import_history_keeps_zero_and_null(client):
     equivalent_json = b'[{"item_id":"abc","title":"Example","listing_url":"https://www.goofish.com/item?id=abc","seller_id":"s","price_fen":2900,"want_count":0}]'
     job = await_job(client, submit_import(client, "2026-11-02T09:00:00+08:00", equivalent_json, extension="json"))
     assert job["result"]["run_id"] == history[0]["run_id"]
+    after_reimport = client.get("/api/v1/observations", params={"item_id": "abc", "dataset": "demo"}).json()["items"]
+    assert len(after_reimport) == 2
     runs = client.get("/api/v1/capture-runs", params={"dataset": "demo"}).json()["items"]
     assert [row["observed_at"] for row in runs] == ["2026-11-02T01:00:00+00:00", "2026-11-01T01:00:00+00:00"]
     assert [row["observation_count"] for row in runs] == [1, 1]
@@ -242,3 +243,42 @@ def test_v1_job_can_finish_when_failure_callback_raises(test_settings):
             raise AssertionError("job failed to reach a terminal state")
         with get_connection(test_settings.db_path) as conn:
             assert conn.execute("SELECT model_name FROM ai_settings").fetchone()[0] == test_settings.openai_model
+
+
+def test_v1_import_supports_legacy_url_and_price_columns(client, test_settings):
+    csv_bytes = (test_settings.fixtures_dir / "sample_import.csv").read_bytes()
+    job = await_job(
+        client,
+        submit_import(client, "2026-11-28T02:00:00Z", csv_bytes, dataset="market"),
+    )
+    run_id = job["result"]["run_id"]
+    rows = client.get("/api/v1/observations", params={"run_id": run_id, "dataset": "market"}).json()["items"]
+    by_id = {row["item_id"]: row for row in rows}
+    assert len(by_id) == 5
+    assert by_id["csv-item-01"]["listing_url"] == "https://www.goofish.com/item?id=csv-item-01"
+    assert by_id["csv-item-01"]["price_fen"] == 2900
+    assert by_id["csv-item-02"]["price_fen"] == 990
+    assert by_id["csv-item-02"]["want_count"] == 0
+    assert by_id["csv-item-02"]["view_count"] == 0
+    assert by_id["csv-item-03"]["price_fen"] == 3900
+    assert by_id["csv-item-03"]["want_count"] is None
+    assert by_id["csv-item-03"]["view_count"] is None
+
+    json_payload = b'[{"item_id":"legacy-json","title":"Legacy","url":"https://www.goofish.com/item?id=legacy-json","price":19.95,"want_count":0}]'
+    json_job = await_job(
+        client,
+        submit_import(client, "2026-11-29T02:00:00Z", json_payload, dataset="market", extension="json"),
+    )
+    json_rows = client.get(
+        "/api/v1/observations", params={"run_id": json_job["result"]["run_id"], "dataset": "market"}
+    ).json()["items"]
+    assert json_rows[0]["price_fen"] == 1995
+    assert json_rows[0]["listing_url"] == "https://www.goofish.com/item?id=legacy-json"
+
+    bad_yuan = b'[{"item_id":"bad","title":"Bad","url":"https://www.goofish.com/item?id=bad","price":-5}]'
+    failed_job = await_job(
+        client,
+        submit_import(client, "2026-11-30T02:00:00Z", bad_yuan, dataset="market", extension="json"),
+        expected="failed",
+    )
+    assert failed_job["error"]["code"] == "invalid_import"

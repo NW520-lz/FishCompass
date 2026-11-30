@@ -1,29 +1,43 @@
 import type {
   AiSettings,
+  CaptureRunV1,
   CollectionRun,
   CollectionSettings,
   CollectionStatus,
   DailyMetric,
+  Dataset,
   ImportResult,
   ListingComparisonRow,
   ListingDraft,
   ModelPayload,
   ModelSamplesResponse,
   MonitoredModel,
+  ObservationV1,
   OpportunityBoard,
   ProductObservation,
   ProductSummary,
   PublishedListing,
+  V1Job,
 } from '@/types/api';
 
 export class ApiError extends Error {
   status: number;
   detail: unknown;
+  code?: string;
+  fields?: Record<string, unknown>;
 
-  constructor(message: string, status: number, detail: unknown) {
+  constructor(
+    message: string,
+    status: number,
+    detail: unknown,
+    code?: string,
+    fields?: Record<string, unknown>
+  ) {
     super(message);
     this.status = status;
     this.detail = detail;
+    this.code = code;
+    this.fields = fields;
   }
 }
 
@@ -36,19 +50,43 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       payload = await res.text();
     }
-    const detail =
-      typeof payload === 'object' && payload !== null && 'detail' in payload
-        ? (payload as { detail: unknown }).detail
-        : payload;
-    const message =
-      typeof detail === 'string'
-        ? detail
-        : typeof detail === 'object' && detail !== null && 'message' in detail
-          ? String((detail as { message: unknown }).message)
-          : `请求失败 (${res.status})`;
-    throw new ApiError(message, res.status, detail);
+    let code: string | undefined;
+    let fields: Record<string, unknown> | undefined;
+    let detail: unknown = payload;
+    let message = `请求失败 (${res.status})`;
+
+    if (typeof payload === 'object' && payload !== null && 'error' in payload) {
+      const errObj = (payload as { error: unknown }).error;
+      detail = errObj;
+      if (typeof errObj === 'object' && errObj !== null) {
+        const typed = errObj as { code?: unknown; message?: unknown; fields?: unknown };
+        if (typeof typed.code === 'string') code = typed.code;
+        if (typeof typed.message === 'string' && typed.message) message = typed.message;
+        if (typeof typed.fields === 'object' && typed.fields !== null) {
+          fields = typed.fields as Record<string, unknown>;
+        }
+      } else if (typeof errObj === 'string' && errObj) {
+        message = errObj;
+      }
+    } else {
+      detail =
+        typeof payload === 'object' && payload !== null && 'detail' in payload
+          ? (payload as { detail: unknown }).detail
+          : payload;
+      message =
+        typeof detail === 'string'
+          ? detail
+          : typeof detail === 'object' && detail !== null && 'message' in detail
+            ? String((detail as { message: unknown }).message)
+            : `请求失败 (${res.status})`;
+    }
+    throw new ApiError(message, res.status, detail, code, fields);
   }
   return (await res.json()) as T;
+}
+
+function requestV1<T>(path: string, init?: RequestInit): Promise<T> {
+  return requestJson<T>(`/api/v1${path}`, init);
 }
 
 export const api = {
@@ -131,6 +169,51 @@ export const api = {
     form.append('source', source);
     form.append('is_demo', String(isDemo));
     return requestJson('/api/samples/import-json', { method: 'POST', body: form });
+  },
+
+  submitImportV1(payload: {
+    file: File;
+    dataset: Dataset;
+    source_name: string;
+    observed_at: string;
+    covered_keywords?: string[];
+    coverage_complete?: boolean;
+    idempotencyKey?: string;
+  }): Promise<{ job_id: string }> {
+    const form = new FormData();
+    form.append('file', payload.file);
+    form.append('dataset', payload.dataset);
+    form.append('source_name', payload.source_name);
+    form.append('observed_at', payload.observed_at);
+    for (const kw of payload.covered_keywords ?? []) {
+      form.append('covered_keywords', kw);
+    }
+    form.append('coverage_complete', String(Boolean(payload.coverage_complete)));
+    const headers: Record<string, string> = {};
+    if (payload.idempotencyKey) {
+      headers['Idempotency-Key'] = payload.idempotencyKey;
+    }
+    return requestV1('/imports', { method: 'POST', body: form, headers });
+  },
+
+  getJobV1<TResult = { run_id?: string }>(jobId: string): Promise<V1Job<TResult>> {
+    return requestV1(`/jobs/${encodeURIComponent(jobId)}`);
+  },
+
+  getCaptureRunsV1(dataset: Dataset = 'market'): Promise<{ items: CaptureRunV1[] }> {
+    return requestV1(`/capture-runs?dataset=${encodeURIComponent(dataset)}`);
+  },
+
+  getObservationsV1(params: {
+    run_id?: string;
+    item_id?: string;
+    dataset?: Dataset;
+  }): Promise<{ items: ObservationV1[] }> {
+    const sp = new URLSearchParams();
+    if (params.run_id) sp.set('run_id', params.run_id);
+    if (params.item_id) sp.set('item_id', params.item_id);
+    if (params.dataset) sp.set('dataset', params.dataset);
+    return requestV1(`/observations?${sp.toString()}`);
   },
 
   getProducts(params: {

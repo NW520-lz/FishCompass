@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
+  ExternalLink,
   History,
   Plus,
   RefreshCw,
@@ -12,15 +13,16 @@ import {
   Trash2,
   Upload,
 } from 'lucide-vue-next';
-import { api } from '@/api/client';
+import { ApiError, api } from '@/api/client';
 import { useToast } from '@/composables/useToast';
 import type {
-  CollectionRun,
+  CaptureRunV1,
   CollectionSettings,
+  Dataset,
   ModelPayload,
   MonitoredModel,
-  ProductObservation,
-  ProductSummary,
+  ObservationV1,
+  V1Job,
 } from '@/types/api';
 import MetricValue from '@/components/MetricValue.vue';
 
@@ -158,6 +160,48 @@ async function removeModel(m: MonitoredModel) {
 }
 
 // --- Collection & Import State ---
+function toLocalDateTimeInput(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatUtcDisplay(iso: string | null): string {
+  if (!iso) return '—';
+  return `${iso.slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+function fenToYuan(fen: number | null): number | null {
+  return fen === null ? null : fen / 100;
+}
+
+function runStatusMeta(status: CaptureRunV1['status']): { label: string; cls: string } {
+  switch (status) {
+    case 'succeeded':
+      return { label: '完整成功', cls: 'badge-success' };
+    case 'partial':
+      return { label: '部分样本', cls: 'badge-warning' };
+    case 'running':
+      return { label: '运行中', cls: 'badge-info' };
+    case 'interrupted':
+      return { label: '已中断', cls: 'badge-neutral' };
+    default:
+      return { label: '失败', cls: 'badge-danger' };
+  }
+}
+
+function jobStatusMeta(status: V1Job['status']): { label: string; cls: string } {
+  switch (status) {
+    case 'succeeded':
+      return { label: '已完成', cls: 'badge-success' };
+    case 'failed':
+      return { label: '失败', cls: 'badge-danger' };
+    case 'running':
+      return { label: '处理中', cls: 'badge-info' };
+    default:
+      return { label: '排队中', cls: 'badge-neutral' };
+  }
+}
+
 const schedule = reactive({
   enabled: false,
   daily_time: '09:00',
@@ -167,16 +211,22 @@ const schedule = reactive({
   stale_hours: 26,
 });
 const scheduleMeta = ref<CollectionSettings | null>(null);
-const runs = ref<CollectionRun[]>([]);
+const activeDataset = ref<Dataset>('market');
+const runs = ref<CaptureRunV1[]>([]);
+const importDataset = ref<Dataset>('market');
 const importSourceLabel = ref('csv_import');
-const importIsDemo = ref(false);
+const importObservedAt = ref(toLocalDateTimeInput());
+const importCoveredKeywords = ref('');
+const importCoverageComplete = ref(false);
 const selectedFile = ref<File | null>(null);
+const fileInputRef = ref<HTMLInputElement | null>(null);
+const importJob = ref<V1Job<{ run_id?: string }> | null>(null);
 const busyCollection = ref(false);
 
 async function loadCollectionTab() {
   const [settingsRes, runsRes] = await Promise.all([
     api.getCollectionSettings(),
-    api.getCollectionRuns(30),
+    api.getCaptureRunsV1(activeDataset.value),
   ]);
   scheduleMeta.value = settingsRes;
   schedule.enabled = settingsRes.enabled;
@@ -185,7 +235,16 @@ async function loadCollectionTab() {
   schedule.adapter_type = settingsRes.adapter_type;
   schedule.active_fixture = settingsRes.active_fixture;
   schedule.stale_hours = settingsRes.stale_hours;
-  runs.value = runsRes;
+  runs.value = runsRes.items;
+}
+
+async function switchDataset(dataset: Dataset) {
+  if (activeDataset.value === dataset) return;
+  activeDataset.value = dataset;
+  selectedRunId.value = null;
+  itemLookupMode.value = false;
+  expandedObsId.value = null;
+  await Promise.all([loadCollectionTab(), loadProductsTab()]);
 }
 
 async function saveSchedule() {
@@ -205,6 +264,9 @@ async function triggerNow(fixtureName: string, simulateFailure = false) {
       simulate_failure: simulateFailure,
     });
     push(res.message, res.ok ? 'success' : 'error');
+    activeDataset.value = 'demo';
+    selectedRunId.value = res.run ? String(res.run.id) : null;
+    itemLookupMode.value = false;
     await Promise.all([loadCollectionTab(), loadProductsTab()]);
     emit('status-changed');
   } catch (err) {
@@ -224,53 +286,178 @@ function handleFilePick(evt: Event) {
   }
 }
 
+async function pollImportJob(jobId: string): Promise<V1Job<{ run_id?: string }>> {
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    const job = await api.getJobV1<{ run_id?: string }>(jobId);
+    importJob.value = job;
+    if (job.status === 'succeeded' || job.status === 'failed') {
+      return job;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 80));
+  }
+  throw new Error('导入任务超时，请刷新后查看运行记录');
+}
+
 async function handleImportUpload() {
   if (!selectedFile.value) {
     push('请先选择 CSV 或 JSON 文件', 'error');
     return;
   }
+  const sourceName = importSourceLabel.value.trim();
+  if (!sourceName) {
+    push('请填写数据来源标识', 'error');
+    return;
+  }
+  const parsedTime = new Date(importObservedAt.value);
+  if (!importObservedAt.value || Number.isNaN(parsedTime.getTime())) {
+    push('请填写有效的观察时间', 'error');
+    return;
+  }
+
   busyCollection.value = true;
   try {
-    const isJson = selectedFile.value.name.toLowerCase().endsWith('.json');
-    const res = isJson
-      ? await api.importJsonFile(selectedFile.value, importSourceLabel.value, importIsDemo.value)
-      : await api.importCsv(selectedFile.value, importSourceLabel.value, importIsDemo.value);
-    push(res.message, 'success');
+    const { job_id } = await api.submitImportV1({
+      file: selectedFile.value,
+      dataset: importDataset.value,
+      source_name: sourceName,
+      observed_at: parsedTime.toISOString(),
+      covered_keywords: splitCommaTerms(importCoveredKeywords.value),
+      coverage_complete: importCoverageComplete.value,
+    });
+    importJob.value = { id: job_id, kind: 'import', status: 'queued', result: null, error: null };
+    const finished = await pollImportJob(job_id);
+    if (finished.status === 'failed') {
+      const msg = finished.error?.message || '导入失败';
+      push(msg, 'error');
+      await loadCollectionTab();
+      return;
+    }
+    const runId = finished.result?.run_id;
+    push(runId ? `导入成功（批次 #${runId}）` : '导入成功', 'success');
     selectedFile.value = null;
+    if (fileInputRef.value) {
+      fileInputRef.value.value = '';
+    }
+    activeDataset.value = importDataset.value;
+    selectedRunId.value = runId ?? null;
+    itemLookupMode.value = false;
     await Promise.all([loadCollectionTab(), loadProductsTab()]);
     emit('status-changed');
   } catch (err) {
-    push(err instanceof Error ? err.message : '导入失败', 'error');
+    if (err instanceof ApiError && err.fields && Object.keys(err.fields).length) {
+      const detail = Object.entries(err.fields)
+        .map(([k, v]) => `${k}: ${String(v)}`)
+        .join('；');
+      push(`${err.message}（${detail}）`, 'error');
+    } else {
+      push(err instanceof Error ? err.message : '导入失败', 'error');
+    }
   } finally {
     busyCollection.value = false;
   }
 }
 
 // --- Product Samples State ---
-const products = ref<ProductSummary[]>([]);
+const observations = ref<ObservationV1[]>([]);
+const selectedRunId = ref<string | null>(null);
 const productQuery = ref('');
 const missingOnly = ref(false);
-const expandedHistoryId = ref<string | null>(null);
-const productHistories = ref<Record<string, ProductObservation[]>>({});
+const itemLookupMode = ref(false);
+const expandedObsId = ref<string | null>(null);
+const observationHistories = ref<Record<string, ObservationV1[]>>({});
+
+const filteredObservations = computed(() => {
+  const qLow = productQuery.value.trim().toLowerCase();
+  return observations.value.filter((obs) => {
+    if (!itemLookupMode.value && qLow) {
+      const haystack = `${obs.item_id} ${obs.title} ${obs.seller_id || ''} ${obs.source_name}`.toLowerCase();
+      if (!haystack.includes(qLow)) return false;
+    }
+    if (missingOnly.value) {
+      const hasMissing =
+        obs.seller_id === null ||
+        obs.price_fen === null ||
+        obs.want_count === null ||
+        obs.view_count === null;
+      if (!hasMissing) return false;
+    }
+    return true;
+  });
+});
 
 async function loadProductsTab() {
-  products.value = await api.getProducts({
-    q: productQuery.value,
-    missing_only: missingOnly.value,
-  });
-}
+  const runsRes = await api.getCaptureRunsV1(activeDataset.value);
+  runs.value = runsRes.items;
+  expandedObsId.value = null;
 
-async function toggleSampleHistory(itemId: string) {
-  if (expandedHistoryId.value === itemId) {
-    expandedHistoryId.value = null;
+  const trimmedQuery = productQuery.value.trim();
+  if (itemLookupMode.value && trimmedQuery) {
+    const res = await api.getObservationsV1({
+      item_id: trimmedQuery,
+      dataset: activeDataset.value,
+    });
+    observations.value = res.items;
     return;
   }
-  expandedHistoryId.value = itemId;
-  productHistories.value[itemId] = await api.getProductHistory(itemId);
+
+  const runExists =
+    selectedRunId.value !== null && runs.value.some((run) => run.id === selectedRunId.value);
+  if (!runExists) {
+    const withObs = runs.value.find((run) => run.observation_count > 0);
+    selectedRunId.value = withObs?.id ?? runs.value[0]?.id ?? null;
+  }
+  if (!selectedRunId.value) {
+    observations.value = [];
+    return;
+  }
+  const res = await api.getObservationsV1({
+    run_id: selectedRunId.value,
+    dataset: activeDataset.value,
+  });
+  observations.value = res.items;
+}
+
+async function handleSelectRun() {
+  itemLookupMode.value = false;
+  await loadProductsTab();
+}
+
+async function handleQueryObservations(crossBatch = false) {
+  itemLookupMode.value = crossBatch && Boolean(productQuery.value.trim());
+  await loadProductsTab();
+}
+
+async function inspectRun(run: CaptureRunV1) {
+  activeDataset.value = run.dataset;
+  selectedRunId.value = run.id;
+  itemLookupMode.value = false;
+  setTab('products');
+  await loadProductsTab();
+}
+
+async function toggleSampleHistory(obs: ObservationV1) {
+  if (expandedObsId.value === obs.id) {
+    expandedObsId.value = null;
+    return;
+  }
+  expandedObsId.value = obs.id;
+  const res = await api.getObservationsV1({
+    item_id: obs.item_id,
+    dataset: obs.dataset,
+  });
+  observationHistories.value[obs.item_id] = res.items;
 }
 
 onMounted(async () => {
   models.value = await api.getModels();
+  const marketRuns = await api.getCaptureRunsV1('market');
+  if (!marketRuns.items.length) {
+    const demoRuns = await api.getCaptureRunsV1('demo');
+    if (demoRuns.items.length) {
+      activeDataset.value = 'demo';
+    }
+  }
   await Promise.all([loadCollectionTab(), loadProductsTab()]);
 });
 </script>
@@ -307,7 +494,7 @@ onMounted(async () => {
           :class="{ active: activeTab === 'products' }"
           @click="setTab('products')"
         >
-          商品样本库（{{ products.length }}）
+          商品样本库（{{ filteredObservations.length }}）
         </button>
       </div>
     </header>
@@ -571,25 +758,42 @@ onMounted(async () => {
         <div class="panel panel-body stack-md">
           <h2 class="panel-title">
             <Upload :size="15" style="vertical-align: -2px; margin-right: 6px" />
-            CSV / JSON 样本导入（与采集共用标准化入口）
+            CSV / JSON 样本导入（异步任务队列）
           </h2>
           <p class="muted-text" style="margin: 0">
-            支持 UTF-8 CSV 与 JSON 数组。缺失值（空 / null / -）将严格存为空，真实 <code>0</code> 照常保存；同一批重复上传不会增加计数。
+            支持 UTF-8 CSV 与 JSON 数组。缺失值（空 / null）严格存为空，真实 <code>0</code> 照常保存；同一批重复导入不会增加历史。
           </p>
           <div>
             <label class="field-label">选择文件（.csv 或 .json）</label>
-            <input type="file" accept=".csv,.json" class="input" @change="handleFilePick" />
+            <input ref="fileInputRef" type="file" accept=".csv,.json" class="input" @change="handleFilePick" />
           </div>
           <div class="two-col">
             <div>
-              <label class="field-label">数据来源标识</label>
+              <label class="field-label">数据分区</label>
+              <select v-model="importDataset" class="select">
+                <option value="market">市场样本（market）</option>
+                <option value="demo">演示数据（demo）</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">数据来源标识 *</label>
               <input v-model="importSourceLabel" class="input" placeholder="csv_import / manual_export" />
             </div>
-            <label class="check-row" style="margin-top: 22px">
-              <input v-model="importIsDemo" type="checkbox" />
-              <span>标记为演示数据</span>
-            </label>
           </div>
+          <div class="two-col">
+            <div>
+              <label class="field-label">观察时间（本地时间，提交转为 UTC）*</label>
+              <input v-model="importObservedAt" type="datetime-local" class="input" />
+            </div>
+            <div>
+              <label class="field-label">覆盖搜索词（可选，逗号分隔）</label>
+              <input v-model="importCoveredKeywords" class="input" placeholder="例如：Claude Code, Seedance" />
+            </div>
+          </div>
+          <label class="check-row">
+            <input v-model="importCoverageComplete" type="checkbox" />
+            <span>已包含全部启用监控词（完整覆盖可用于更新榜单）</span>
+          </label>
           <button
             type="button"
             class="btn btn-primary"
@@ -597,14 +801,53 @@ onMounted(async () => {
             @click="handleImportUpload"
           >
             <Upload :size="14" />
-            导入选中文件
+            {{ busyCollection ? '导入处理中...' : '提交导入任务' }}
           </button>
+
+          <div v-if="importJob" class="panel-subtle panel-body stack-sm">
+            <div class="row-wrap" style="justify-content: space-between">
+              <div class="row-wrap">
+                <strong style="font-size: 12.5px">导入任务</strong>
+                <span class="mono">{{ importJob.id.slice(0, 12) }}</span>
+              </div>
+              <span class="badge" :class="jobStatusMeta(importJob.status).cls">
+                {{ jobStatusMeta(importJob.status).label }}
+              </span>
+            </div>
+            <div v-if="importJob.status === 'succeeded' && importJob.result?.run_id" class="muted-text">
+              已完成入库，生成采集批次 <span class="mono">#{{ importJob.result.run_id }}</span>。
+            </div>
+            <div v-if="importJob.status === 'failed' && importJob.error" style="color: var(--status-danger); font-size: 12.5px">
+              {{ importJob.error.message }}
+              <span v-if="importJob.error.fields && Object.keys(importJob.error.fields).length">
+                （{{ Object.entries(importJob.error.fields).map(([k, v]) => `${k}: ${String(v)}`).join('；') }}）
+              </span>
+            </div>
+          </div>
         </div>
       </div>
 
       <div class="panel">
         <div class="panel-header">
           <h2 class="panel-title">采集与导入运行记录（{{ runs.length }}）</h2>
+          <div class="tab-bar" role="group" aria-label="运行记录数据分区">
+            <button
+              type="button"
+              class="tab-btn"
+              :class="{ active: activeDataset === 'market' }"
+              @click="switchDataset('market')"
+            >
+              市场样本
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              :class="{ active: activeDataset === 'demo' }"
+              @click="switchDataset('demo')"
+            >
+              演示数据
+            </button>
+          </div>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -612,44 +855,48 @@ onMounted(async () => {
               <tr>
                 <th>批次</th>
                 <th>状态</th>
-                <th>触发方式与来源</th>
-                <th class="num-col">原始条数</th>
-                <th class="num-col">去重商品</th>
-                <th class="num-col">新增快照</th>
-                <th>完成时间与说明</th>
+                <th>来源与覆盖范围</th>
+                <th class="num-col">观察数</th>
+                <th>观察时间</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="r in runs" :key="r.id">
                 <td class="mono">#{{ r.id }}</td>
                 <td>
-                  <span
-                    class="badge"
-                    :class="r.status === 'success' ? 'badge-success' : 'badge-danger'"
-                  >
-                    {{ r.status === 'success' ? '成功' : '失败' }}
+                  <span class="badge" :class="runStatusMeta(r.status).cls">
+                    {{ runStatusMeta(r.status).label }}
                   </span>
                 </td>
                 <td>
                   <div class="row-wrap">
-                    <span>{{ r.trigger_type }}</span>
-                    <span class="badge badge-neutral">{{ r.source }}</span>
-                    <span v-if="r.is_demo" class="badge badge-demo">演示</span>
+                    <span class="badge badge-neutral">{{ r.source_name }}</span>
+                    <span v-if="r.dataset === 'demo'" class="badge badge-demo">演示</span>
+                    <span class="badge" :class="r.coverage_complete ? 'badge-success' : 'badge-warning'">
+                      {{ r.coverage_complete ? '完整覆盖' : '部分样本' }}
+                    </span>
+                  </div>
+                  <div v-if="r.covered_keywords.length" class="muted-text" style="margin-top: 4px">
+                    词：{{ r.covered_keywords.join(' / ') }}
                   </div>
                 </td>
-                <td class="num-col">{{ r.total_received }}</td>
-                <td class="num-col">{{ r.unique_items_count }}</td>
-                <td class="num-col">{{ r.new_observations_count }}</td>
+                <td class="num-col">{{ r.observation_count }}</td>
+                <td class="mono">{{ formatUtcDisplay(r.observed_at) }}</td>
                 <td>
-                  <div>{{ r.finished_at.slice(0, 19).replace('T', ' ') }}</div>
-                  <div v-if="r.error_message" style="color: var(--status-danger); font-size: 12px">
-                    {{ r.error_message }}
-                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="r.observation_count === 0"
+                    @click="inspectRun(r)"
+                  >
+                    查看样本
+                  </button>
                 </td>
               </tr>
               <tr v-if="!runs.length">
-                <td colspan="7" class="muted-text" style="text-align: center; padding: 20px">
-                  暂无运行记录
+                <td colspan="6" class="muted-text" style="text-align: center; padding: 20px">
+                  当前分区暂无运行记录
                 </td>
               </tr>
             </tbody>
@@ -660,22 +907,73 @@ onMounted(async () => {
 
     <!-- TAB 3: Product Sample Explorer -->
     <section v-if="activeTab === 'products'" class="stack-md">
-      <div class="panel panel-body row-wrap" style="justify-content: space-between">
-        <div class="row-wrap" style="flex: 1">
-          <input
-            v-model="productQuery"
-            type="search"
-            class="input"
-            style="max-width: 320px"
-            placeholder="搜索商品 ID、标题、卖家或关键词..."
-            @keydown.enter="loadProductsTab"
-          />
-          <label class="check-row">
-            <input v-model="missingOnly" type="checkbox" @change="loadProductsTab" />
-            <span>仅显示存在缺失字段的样本</span>
-          </label>
+      <div class="panel panel-body stack-sm">
+        <div class="row-wrap" style="justify-content: space-between">
+          <div class="row-wrap">
+            <div class="tab-bar" role="group" aria-label="样本库数据分区">
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: activeDataset === 'market' }"
+                @click="switchDataset('market')"
+              >
+                市场样本 (market)
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: activeDataset === 'demo' }"
+                @click="switchDataset('demo')"
+              >
+                演示数据 (demo)
+              </button>
+            </div>
+            <select
+              v-model="selectedRunId"
+              class="select"
+              style="min-width: 280px; width: auto"
+              aria-label="选择采集批次"
+              @change="handleSelectRun"
+            >
+              <option v-if="!runs.length" :value="null">当前分区暂无批次</option>
+              <option v-for="r in runs" :key="r.id" :value="r.id">
+                #{{ r.id }} · {{ r.source_name }} · {{ formatUtcDisplay(r.observed_at) }}（{{ r.observation_count }}条）
+              </option>
+            </select>
+          </div>
+          <span v-if="itemLookupMode" class="badge badge-info">
+            正在按商品 ID「{{ productQuery.trim() }}」查看跨批次历史
+          </span>
         </div>
-        <button type="button" class="btn" @click="loadProductsTab">查询样本</button>
+
+        <div class="row-wrap" style="justify-content: space-between">
+          <div class="row-wrap" style="flex: 1">
+            <input
+              v-model="productQuery"
+              type="search"
+              class="input"
+              style="max-width: 320px"
+              placeholder="输入关键词筛当前批次，或按商品 ID 查跨批次历史..."
+              @keydown.enter="handleQueryObservations(false)"
+            />
+            <label class="check-row">
+              <input v-model="missingOnly" type="checkbox" />
+              <span>仅显示存在缺失字段的样本</span>
+            </label>
+          </div>
+          <div class="row-wrap">
+            <button type="button" class="btn" @click="handleQueryObservations(false)">查看批次样本</button>
+            <button
+              type="button"
+              class="btn btn-ghost"
+              :disabled="!productQuery.trim()"
+              @click="handleQueryObservations(true)"
+            >
+              <History :size="13" />
+              按商品 ID 查跨批次历史
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="panel table-wrap">
@@ -687,70 +985,99 @@ onMounted(async () => {
               <th class="num-col">标价</th>
               <th class="num-col">想要人数</th>
               <th class="num-col">浏览量</th>
-              <th class="num-col">观察次数</th>
-              <th>来源 / 历史</th>
+              <th>观察时间</th>
+              <th>来源 / 详情历史</th>
             </tr>
           </thead>
           <tbody>
-            <template v-for="p in products" :key="p.item_id">
+            <template v-for="obs in filteredObservations" :key="obs.id">
               <tr>
                 <td>
-                  <a :href="p.latest_url" target="_blank" rel="noopener noreferrer" style="font-weight: 550">
-                    {{ p.latest_title }}
+                  <a :href="obs.listing_url" target="_blank" rel="noopener noreferrer" style="font-weight: 550">
+                    {{ obs.title }}
                   </a>
                   <div class="row-wrap" style="margin-top: 4px">
-                    <span class="mono">{{ p.item_id }}</span>
-                    <span v-for="kw in p.matched_keywords" :key="kw" class="badge badge-neutral">
-                      {{ kw }}
-                    </span>
+                    <span class="mono">{{ obs.item_id }}</span>
+                    <a
+                      :href="obs.listing_url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="muted-text"
+                      style="display: inline-flex; align-items: center; gap: 3px"
+                    >
+                      <ExternalLink :size="11" />
+                      原链接
+                    </a>
                   </div>
                 </td>
                 <td>
-                  <span v-if="p.latest_seller_id">{{ p.latest_seller_name || p.latest_seller_id }}</span>
+                  <span v-if="obs.seller_id" class="mono">{{ obs.seller_id }}</span>
                   <MetricValue v-else :value="null" missing-label="卖家缺失" />
                 </td>
-                <td class="num-col"><MetricValue :value="p.latest_price" kind="price" /></td>
-                <td class="num-col"><MetricValue :value="p.latest_want_count" /></td>
-                <td class="num-col"><MetricValue :value="p.latest_view_count" /></td>
-                <td class="num-col">{{ p.observation_count }}</td>
+                <td class="num-col"><MetricValue :value="fenToYuan(obs.price_fen)" kind="price" /></td>
+                <td class="num-col"><MetricValue :value="obs.want_count" /></td>
+                <td class="num-col"><MetricValue :value="obs.view_count" /></td>
+                <td class="mono">{{ formatUtcDisplay(obs.observed_at) }}</td>
                 <td>
                   <div class="row-wrap">
-                    <span class="badge badge-neutral">{{ p.latest_source }}</span>
-                    <span v-if="p.is_demo" class="badge badge-demo">演示</span>
+                    <span class="badge badge-neutral">{{ obs.source_name }}</span>
+                    <span v-if="obs.dataset === 'demo'" class="badge badge-demo">演示</span>
                     <button
                       type="button"
                       class="btn btn-ghost btn-sm"
-                      @click="toggleSampleHistory(p.item_id)"
+                      @click="toggleSampleHistory(obs)"
                     >
                       <History :size="13" />
-                      历史
+                      详情与历史
                     </button>
                   </div>
                 </td>
               </tr>
-              <tr v-if="expandedHistoryId === p.item_id">
+              <tr v-if="expandedObsId === obs.id">
                 <td colspan="7" style="background: var(--surface); padding: 12px 16px">
                   <div class="stack-sm">
-                    <strong style="font-size: 12px">商品 {{ p.item_id }} 观察快照：</strong>
+                    <div class="row-wrap" style="gap: 16px; font-size: 12.5px">
+                      <span>
+                        <strong>原链接：</strong>
+                        <a :href="obs.listing_url" target="_blank" rel="noopener noreferrer" class="mono">
+                          {{ obs.listing_url }}
+                        </a>
+                      </span>
+                      <span>
+                        <strong>描述：</strong>
+                        <span v-if="obs.description">{{ obs.description }}</span>
+                        <MetricValue v-else :value="null" missing-label="无描述" />
+                      </span>
+                      <span>
+                        <strong>封面：</strong>
+                        <a v-if="obs.cover_url" :href="obs.cover_url" target="_blank" rel="noopener noreferrer">
+                          查看封面
+                        </a>
+                        <MetricValue v-else :value="null" missing-label="无封面" />
+                      </span>
+                    </div>
+                    <strong style="font-size: 12px">商品 {{ obs.item_id }} 跨批次历史（{{ (observationHistories[obs.item_id] || []).length }} 条）：</strong>
                     <div
-                      v-for="snap in productHistories[p.item_id] || []"
+                      v-for="snap in observationHistories[obs.item_id] || []"
                       :key="snap.id"
                       class="row-wrap"
                       style="gap: 14px; font-size: 12.5px"
                     >
-                      <span class="mono">{{ snap.observed_at.slice(0, 19).replace('T', ' ') }}</span>
-                      <span>标价：<MetricValue :value="snap.price" kind="price" /></span>
+                      <span class="mono">{{ formatUtcDisplay(snap.observed_at) }}</span>
+                      <span class="mono">批次 #{{ snap.run_id }}</span>
+                      <span>标价：<MetricValue :value="fenToYuan(snap.price_fen)" kind="price" /></span>
                       <span>想要：<MetricValue :value="snap.want_count" /></span>
                       <span>浏览：<MetricValue :value="snap.view_count" /></span>
-                      <span class="badge badge-neutral">{{ snap.source }}</span>
+                      <span class="badge badge-neutral">{{ snap.source_name }}</span>
+                      <a :href="snap.listing_url" target="_blank" rel="noopener noreferrer">原链接</a>
                     </div>
                   </div>
                 </td>
               </tr>
             </template>
-            <tr v-if="!products.length">
+            <tr v-if="!filteredObservations.length">
               <td colspan="7" class="muted-text" style="text-align: center; padding: 20px">
-                暂无商品样本，请先在「采集调度与导入」导入文件或触发离线样本。
+                暂无商品样本，请先在「采集调度与导入」导入文件，或切换数据分区/批次。
               </td>
             </tr>
           </tbody>
