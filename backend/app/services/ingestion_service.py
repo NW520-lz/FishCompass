@@ -6,6 +6,7 @@ import json
 import sqlite3
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from app.adapters.collector_base import NormalizedSample
@@ -435,20 +436,40 @@ def capture_run_v1(row: sqlite3.Row) -> CaptureRunV1:
     )
 
 
+def _capture_run_rows(conn: sqlite3.Connection, dataset: Dataset) -> list[sqlite3.Row]:
+    return conn.execute(
+        """
+        SELECT cr.*, (
+            SELECT COUNT(*) FROM product_observations po
+            WHERE po.run_id = cr.id AND po.is_demo = cr.is_demo
+        ) AS dataset_observation_count
+        FROM collection_runs cr WHERE cr.is_demo = ?
+        """,
+        (int(dataset == "demo"),),
+    ).fetchall()
+
+
 def list_capture_runs_v1(db_path: Path, dataset: Dataset) -> list[CaptureRunV1]:
     with get_connection(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT cr.*, (
-                SELECT COUNT(*) FROM product_observations po
-                WHERE po.run_id = cr.id AND po.is_demo = cr.is_demo
-            ) AS dataset_observation_count
-            FROM collection_runs cr WHERE cr.is_demo = ?
-            ORDER BY julianday(COALESCE(observed_at, started_at)) DESC, observed_at DESC, id DESC
-            """,
-            (int(dataset == "demo"),),
-        ).fetchall()
-    return [capture_run_v1(row) for row in rows]
+        runs = [capture_run_v1(row) for row in _capture_run_rows(conn, dataset)]
+    return sorted(runs, key=lambda run: (datetime.fromisoformat(run.observed_at), int(run.id)), reverse=True)
+
+
+def select_board_runs(
+    conn: sqlite3.Connection, dataset: Dataset,
+) -> tuple[CaptureRunV1 | None, CaptureRunV1 | None]:
+    runs = [capture_run_v1(row) for row in _capture_run_rows(conn, dataset)]
+    complete = max(
+        (run for run in runs if run.status == "succeeded"),
+        key=lambda run: (datetime.fromisoformat(run.observed_at), int(run.id)),
+        default=None,
+    )
+    latest = max(
+        runs,
+        key=lambda run: (datetime.fromisoformat(run.started_at), int(run.id)),
+        default=None,
+    )
+    return complete, latest
 
 
 def observation_v1(row: sqlite3.Row) -> ObservationV1:

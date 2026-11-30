@@ -6,18 +6,38 @@ import re
 import statistics
 from collections import Counter
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 
+from app.db import get_connection
 from app.schemas import (
     CollectionStatusOut,
     CompetitorInsightsOut,
+    Dataset,
     ModelOut,
+    ModelOutV1,
+    ObservationV1,
     OpportunityBoardOut,
+    OpportunityBoardV1,
     OpportunityEntryOut,
+    OpportunityEntryV1,
     ProductObservationOut,
 )
-from app.services.ingestion_service import get_latest_run, get_latest_success_run, get_run_by_id
-from app.services.matching_service import get_run_observations, list_models, match_observations_to_model
+from app.services.ingestion_service import (
+    get_latest_run,
+    get_latest_success_run,
+    get_run_by_id,
+    model_evidence_rows,
+    observation_v1,
+    select_board_runs,
+)
+from app.services.matching_service import (
+    get_run_observations,
+    list_models,
+    match_observations_to_model,
+    model_out_v1,
+    row_to_model,
+)
 
 MIN_VALID_SAMPLES = 3
 MIN_TOTAL_WANTS = 5
@@ -297,4 +317,74 @@ def compute_opportunity_board(
         },
         ranked=ranked,
         observation_zone=observation_zone,
+    )
+
+
+def _evaluate_entry_v1(
+    model: ModelOutV1, samples: list[ObservationV1], *, has_batch: bool,
+) -> OpportunityEntryV1:
+    valid_wants = [
+        sample.want_count for sample in samples
+        if sample.seller_id is not None and sample.want_count is not None
+    ]
+    want_total = sum(valid_wants) if valid_wants else None
+    prices = [sample.price_fen for sample in samples if sample.price_fen is not None]
+
+    reasons = []
+    if not has_batch:
+        reasons.append("no_batch")
+    elif not samples:
+        reasons.append("no_match")
+    elif len(valid_wants) < MIN_VALID_SAMPLES:
+        reasons.append("insufficient_samples")
+    elif want_total < MIN_TOTAL_WANTS:
+        reasons.append("low_demand")
+
+    return OpportunityEntryV1(
+        model_id=model.id,
+        name=model.name,
+        category=model.category,
+        integration_status=model.integration_status,
+        sample_item_count=len(samples),
+        valid_sample_count=len(valid_wants),
+        seller_count=len({sample.seller_id for sample in samples if sample.seller_id is not None}),
+        want_total=want_total,
+        mean_want_count=want_total / len(valid_wants) if want_total is not None else None,
+        price_range_fen=(min(prices), max(prices)) if prices else None,
+        reason_codes=reasons,
+    )
+
+
+def compute_opportunity_board_v1(db_path: Path, dataset: Dataset) -> OpportunityBoardV1:
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        run, latest_attempt = select_board_runs(conn, dataset)
+        ranked: list[OpportunityEntryV1] = []
+        watching: list[OpportunityEntryV1] = []
+        models = conn.execute("SELECT * FROM monitored_models ORDER BY id").fetchall()
+        for row in models:
+            model = model_out_v1(row_to_model(row))
+            samples = [
+                observation_v1(evidence) for evidence in model_evidence_rows(
+                    conn, run_id=int(run.id), model_id=row["id"],
+                )
+            ] if run is not None else []
+            entry = _evaluate_entry_v1(model, samples, has_batch=run is not None)
+            (watching if entry.reason_codes else ranked).append(entry)
+
+    ranked.sort(key=lambda entry: (
+        entry.seller_count,
+        -Fraction(entry.want_total, entry.valid_sample_count),
+        entry.name.casefold(),
+        entry.model_id,
+    ))
+    watching.sort(key=lambda entry: (entry.name.casefold(), entry.model_id))
+
+    data_status = "current"
+    if run is None:
+        data_status = "empty"
+    elif latest_attempt is not None and latest_attempt.status in {"failed", "partial", "interrupted"}:
+        data_status = "stale"
+    return OpportunityBoardV1(
+        run=run, latest_attempt=latest_attempt, data_status=data_status, ranked=ranked, watching=watching,
     )

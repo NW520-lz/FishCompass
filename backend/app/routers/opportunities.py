@@ -8,10 +8,10 @@ from fastapi import APIRouter, Query, Request
 
 from app.api_errors import ApiError
 from app.db import get_connection
-from app.schemas import EvidencePageV1, OpportunityBoardOut
+from app.schemas import Dataset, EvidencePageV1, OpportunityBoardOut, OpportunityBoardV1
 from app.services.ingestion_service import model_evidence_rows, observation_v1
 from app.services.matching_service import model_id_number
-from app.services.ranking_service import compute_opportunity_board
+from app.services.ranking_service import compute_opportunity_board, compute_opportunity_board_v1
 from app.services.scheduler_service import get_collection_settings
 
 router = APIRouter(tags=["opportunities"])
@@ -38,6 +38,10 @@ def get_opportunities(
         next_scheduled_at=settings.next_scheduled_at,
     )
 
+
+@v1_router.get("/opportunities")
+def get_opportunities_v1(request: Request, dataset: Dataset = "market") -> OpportunityBoardV1:
+    return compute_opportunity_board_v1(request.app.state.settings.db_path, dataset)
 
 
 @v1_router.get("/opportunities/{model_id}/evidence")

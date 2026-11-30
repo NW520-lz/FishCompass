@@ -85,6 +85,28 @@ class CaptureRunV1(BaseModel):
     finished_at: str | None = None
 
 
+class OpportunityEntryV1(BaseModel):
+    model_id: str
+    name: str
+    category: Literal["llm", "video_generation", "other"]
+    integration_status: Literal["connected", "not_connected"]
+    sample_item_count: int
+    valid_sample_count: int
+    seller_count: int
+    want_total: int | None
+    mean_want_count: float | None
+    price_range_fen: tuple[int, int] | None
+    reason_codes: list[Literal["no_batch", "no_match", "insufficient_samples", "low_demand"]]
+
+
+class OpportunityBoardV1(BaseModel):
+    run: CaptureRunV1 | None
+    latest_attempt: CaptureRunV1 | None
+    data_status: Literal["current", "stale", "empty"]
+    ranked: list[OpportunityEntryV1]
+    watching: list[OpportunityEntryV1]
+
+
 class ObservationV1(BaseModel):
     id: str
     run_id: str

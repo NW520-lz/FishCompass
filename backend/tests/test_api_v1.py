@@ -392,3 +392,103 @@ def test_v1_import_uses_enqueue_directory_and_replay_preserves_batch(test_settin
     runs = client.get("/api/v1/capture-runs", params={"dataset": "demo"}).json()["items"]
     assert [run["status"] for run in runs] == ["partial", "succeeded"]
     client.close()
+
+
+def test_v1_ranking_is_competition_first_and_demo_is_separate(client):
+    for name in ("Alpha", "Beta", "Gamma", "Delta", "Epsilon"):
+        response = client.post("/api/v1/models", json={
+            "name": name,
+            "category": "llm",
+            "keywords": [name],
+            "monitoring_enabled": True,
+            "integration_status": "connected" if name == "Beta" else "not_connected",
+        })
+        assert response.status_code == 201, response.text
+
+    rows = [
+        ("Alpha", "1", 3, 0), ("Alpha", "1", 2, 100), ("Alpha", "1", 0, 50),
+        ("Beta", "2", 60, ""), ("Beta", "3", 40, ""), ("Beta", "3", 20, ""),
+        ("Beta", "6", "", ""), ("Beta", "", 500, ""),
+        ("Gamma", "4", 19, ""), ("Gamma", "", 80, ""),
+        ("Delta", "5", 0, ""), ("Delta", "5", 0, ""), ("Delta", "5", 0, ""),
+        ("Epsilon", "7", "", ""), ("Epsilon", "", 80, ""),
+    ]
+    csv = "item_id,title,listing_url,seller_id,want_count,price_fen\n"
+    for index, (model, seller, wants, price) in enumerate(rows):
+        csv += f"{index},{model},https://www.goofish.com/item?id={index},{seller},{wants},{price}\n"
+    job = await_job(client, submit_import(
+        client, "2026-11-02T01:00:00Z", csv.encode(),
+        covered_keywords='["Alpha","Beta","Gamma","Delta","Epsilon"]', coverage_complete="true",
+    ))
+    response = client.get("/api/v1/opportunities", params={"dataset": "demo"})
+    assert response.status_code == 200, response.text
+    board = response.json()
+    assert board["run"]["id"] == board["latest_attempt"]["id"] == job["result"]["run_id"]
+    assert board["data_status"] == "current"
+    alpha, beta = board["ranked"]
+    assert [alpha["name"], beta["name"]] == ["Alpha", "Beta"]
+    assert isinstance(alpha["model_id"], str)
+    assert alpha["category"] == "llm"
+    assert alpha["integration_status"] == "not_connected"
+    assert alpha["price_range_fen"] == [0, 100]
+    assert alpha["want_total"] == 5
+    assert beta["valid_sample_count"] == 3
+    assert beta["sample_item_count"] == 5
+    assert beta["seller_count"] == 3
+    assert beta["want_total"] == 120
+    assert beta["mean_want_count"] == 40
+    assert beta["price_range_fen"] is None
+    watching = {entry["name"]: entry for entry in board["watching"]}
+    assert watching["Gamma"]["reason_codes"] == ["insufficient_samples"]
+    assert watching["Delta"]["reason_codes"] == ["low_demand"]
+    assert watching["Delta"]["want_total"] == watching["Delta"]["mean_want_count"] == 0
+    assert watching["Epsilon"]["want_total"] is None
+    assert watching["Epsilon"]["mean_want_count"] is None
+    market = client.get("/api/v1/opportunities").json()
+    assert market["data_status"] == "empty"
+    assert market["run"] is market["latest_attempt"] is None
+    assert not market["ranked"]
+    assert all(entry["reason_codes"] == ["no_batch"] for entry in market["watching"])
+
+
+def test_v1_ranking_retains_newest_complete_evidence_after_backfills_and_failed_attempts(client):
+    alpha = client.post("/api/v1/models", json={
+        "name": "Alpha", "category": "video_generation", "keywords": ["Alpha"], "monitoring_enabled": True,
+    }).json()
+    assert client.post("/api/v1/models", json={"name": "Unmonitored", "category": "llm"}).status_code == 201
+    board_path = "/api/v1/opportunities?dataset=demo"
+
+    def submit(stamp, first_wants, *, complete=True, expected="succeeded"):
+        csv = "item_id,title,listing_url,seller_id,want_count\n"
+        for index, wants in enumerate((first_wants, 3, 3), start=1):
+            csv += f"{index},Alpha,https://www.goofish.com/item?id={index},s1,{wants}\n"
+        fields = {"covered_keywords": '["Alpha"]', "coverage_complete": "true"} if complete else {}
+        return await_job(client, submit_import(client, stamp, csv.encode(), **fields), expected=expected)
+
+    current = submit("2026-11-03T01:00:00.000002Z", 3)["result"]["run_id"]
+    backfill = submit("2026-11-03T09:00:00.000001+08:00", 11)["result"]["run_id"]
+    board = client.get(board_path).json()
+    assert board["run"]["id"] == current
+    assert board["latest_attempt"]["id"] == backfill
+    assert board["data_status"] == "current"
+    assert board["ranked"][0]["category"] == "video_generation"
+    assert board["watching"][0]["reason_codes"] == ["no_match"]
+
+    partial = submit("2026-11-04T01:00:00Z", 17, complete=False)["result"]["run_id"]
+    board = client.get(board_path).json()
+    assert board["run"]["id"] == current
+    assert board["latest_attempt"]["id"] == partial
+    assert board["latest_attempt"]["status"] == "partial"
+    assert board["data_status"] == "stale"
+
+    submit("2026-11-05T01:00:00Z", "invalid", expected="failed")
+    board = client.get(board_path).json()
+    assert board["run"]["id"] == current
+    assert board["latest_attempt"]["status"] == "failed"
+    assert board["data_status"] == "stale"
+    assert board["ranked"][0]["want_total"] == 9
+
+    evidence = client.get(
+        f"/api/v1/opportunities/{alpha['id']}/evidence", params={"run_id": current},
+    ).json()
+    assert [item["want_count"] for item in evidence["items"]] == [3, 3, 3]
