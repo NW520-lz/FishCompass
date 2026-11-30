@@ -79,14 +79,9 @@ class JobQueue:
         """Create the job and replay record in the caller's write transaction."""
         if key is not None:
             fingerprint = fingerprint or request_fingerprint(payload)
-            existing = conn.execute(
-                "SELECT fingerprint, job_id FROM job_idempotency WHERE route = ? AND key = ?",
-                (route, key),
-            ).fetchone()
+            existing = self.replay(conn, route=route, key=key, fingerprint=fingerprint)
             if existing is not None:
-                if existing["fingerprint"] != fingerprint:
-                    raise ApiError(409, "idempotency_conflict", "此幂等键已用于不同的请求")
-                return existing["job_id"]
+                return existing
 
         job_id = uuid4().hex
         conn.execute(
@@ -99,6 +94,17 @@ class JobQueue:
                 (route, key, fingerprint, job_id),
             )
         return job_id
+
+    def replay(self, conn: sqlite3.Connection, *, route: str, key: str, fingerprint: str) -> str | None:
+        existing = conn.execute(
+            "SELECT fingerprint, job_id FROM job_idempotency WHERE route = ? AND key = ?",
+            (route, key),
+        ).fetchone()
+        if existing is None:
+            return None
+        if existing["fingerprint"] != fingerprint:
+            raise ApiError(409, "idempotency_conflict", "此幂等键已用于不同的请求")
+        return existing["job_id"]
 
     def get(self, job_id: str) -> dict:
         with get_connection(self.db_path) as conn:

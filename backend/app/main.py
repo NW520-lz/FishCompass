@@ -13,11 +13,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.adapters.copywriter_base import CopywriterAdapter
 from app.api_errors import install_error_handlers
 from app.config import Settings
 from app.db import init_db
 from app.routers import collections, drafts, listings, models, opportunities, samples, v1
 from app.services.capture_service import prepare_capture, record_capture_failure
+from app.services.draft_service import prepare_draft
 from app.services.import_service import prepare_import, record_import_failure
 from app.services.jobs_service import JobQueue
 from app.services.scheduler_service import run_capture_scheduler_tick, run_scheduler_tick
@@ -41,9 +43,10 @@ async def _scheduler_loop(settings: Settings, stop: asyncio.Event) -> None:
             continue
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, copywriter: CopywriterAdapter | None = None) -> FastAPI:
     app_settings = settings or Settings()
     jobs = JobQueue(app_settings.db_path)
+    jobs.register("generate_draft", partial(prepare_draft, app_settings.db_path, copywriter=copywriter))
     jobs.register("import", partial(prepare_import, app_settings.db_path), on_failure=record_import_failure)
     jobs.register(
         "capture", partial(prepare_capture, app_settings.db_path, app_settings.fixtures_dir),

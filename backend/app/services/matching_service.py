@@ -94,7 +94,7 @@ def _directory_values(payload: ModelCreateV1 | ModelPatchV1) -> dict:
     return values
 
 
-def model_out_v1(model: ModelOut) -> ModelOutV1:
+def model_out_v1(model: ModelOut, *, offer_complete: bool = False) -> ModelOutV1:
     return ModelOutV1(
         id=str(model.id),
         name=model.name,
@@ -103,7 +103,7 @@ def model_out_v1(model: ModelOut) -> ModelOutV1:
         keywords=model.keywords,
         monitoring_enabled=model.monitoring_enabled,
         integration_status="connected" if model.is_integrated else "not_connected",
-        offer_complete=model.readiness.ready,
+        offer_complete=offer_complete,
         created_at=model.created_at,
         updated_at=model.updated_at,
     )

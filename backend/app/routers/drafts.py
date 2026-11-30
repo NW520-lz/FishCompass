@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from typing import Annotated
 
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request
+
+from app.api_errors import ApiError
 from app.schemas import (
     AiSettingsOut,
     AiSettingsUpdate,
     DraftCreateRequest,
     DraftGenerateRequest,
+    DraftGenerateV1,
     DraftOut,
+    DraftRevisionCreateV1,
     DraftUpdateRequest,
 )
 from app.services.draft_service import (
@@ -19,11 +24,56 @@ from app.services.draft_service import (
     generate_listing_draft,
     get_ai_settings,
     list_drafts,
+    model_drafts,
+    read_draft,
+    request_draft,
+    save_draft_revision,
     update_ai_settings,
     update_draft,
 )
+from app.services.matching_service import model_id_number
 
 router = APIRouter(tags=["drafts"])
+v1_router = APIRouter(tags=["drafts"])
+
+
+@v1_router.get("/models/{model_id}/drafts")
+def list_model_drafts(request: Request, model_id: str) -> dict:
+    return {"items": model_drafts(request.app.state.settings.db_path, model_id_number(model_id))}
+
+
+@v1_router.post("/models/{model_id}/drafts", status_code=202)
+def queue_draft(
+    request: Request, model_id: str, payload: DraftGenerateV1,
+    idempotency_key: Annotated[str | None, Header(max_length=255)] = None,
+) -> dict:
+    job_id = request_draft(request.app.state.jobs, model_id_number(model_id), payload, idempotency_key)
+    return {"job_id": job_id}
+
+
+DraftId = Annotated[str, Path(max_length=64)]
+
+
+def draft_number(draft_id: str) -> int:
+    if not draft_id.isascii() or not draft_id.isdecimal() or not 0 < int(draft_id) < 2**63:
+        raise ApiError(404, "draft_not_found", "草稿不存在")
+    return int(draft_id)
+
+
+@v1_router.get("/drafts/{draft_id}")
+def read_draft_route(
+    request: Request, draft_id: DraftId,
+    revision_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+) -> dict:
+    return read_draft(request.app.state.settings.db_path, draft_number(draft_id), revision_id)
+
+
+@v1_router.post("/drafts/{draft_id}/revisions", status_code=201)
+def save_draft_route(
+    request: Request, draft_id: DraftId, payload: DraftRevisionCreateV1,
+    idempotency_key: Annotated[str | None, Header(max_length=255)] = None,
+) -> dict:
+    return save_draft_revision(request.app.state.settings.db_path, draft_number(draft_id), payload, idempotency_key)
 
 
 @router.get("/api/settings/ai", response_model=AiSettingsOut)

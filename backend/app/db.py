@@ -212,6 +212,41 @@ CREATE TABLE IF NOT EXISTS published_listings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS model_offer_revisions (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    model_id INTEGER NOT NULL REFERENCES monitored_models(id) ON DELETE CASCADE,
+    offer_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_offer_revision_model ON model_offer_revisions (model_id, sequence DESC);
+
+CREATE TABLE IF NOT EXISTS listing_draft_revisions (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    draft_id INTEGER NOT NULL REFERENCES listing_drafts(id) ON DELETE CASCADE,
+    offer_revision_id TEXT REFERENCES model_offer_revisions(id),
+    evidence_run_id INTEGER REFERENCES collection_runs(id),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    price_display TEXT NOT NULL,
+    selling_points_json TEXT NOT NULL,
+    version_label TEXT NOT NULL,
+    cover_layout_notes TEXT NOT NULL,
+    generator_source TEXT NOT NULL,
+    compliance_warnings_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_revision_draft ON listing_draft_revisions (draft_id, sequence DESC);
+
+CREATE TABLE IF NOT EXISTS draft_revision_idempotency (
+    draft_id INTEGER NOT NULL REFERENCES listing_drafts(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    revision_id TEXT NOT NULL REFERENCES listing_draft_revisions(id) ON DELETE CASCADE,
+    PRIMARY KEY (draft_id, key)
+);
+
 CREATE TABLE IF NOT EXISTS test_metrics_daily (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     listing_id INTEGER NOT NULL REFERENCES published_listings(id) ON DELETE CASCADE,
@@ -256,6 +291,18 @@ def init_db(db_path: Path, default_ai_base_url: str = "", default_ai_key: str = 
             "description": "TEXT",
             "cover_url": "TEXT",
         })
+        conn.execute(
+            """
+            INSERT INTO listing_draft_revisions (
+                id, draft_id, title, description, price_display, selling_points_json, version_label,
+                cover_layout_notes, generator_source, compliance_warnings_json, created_at
+            )
+            SELECT lower(hex(randomblob(16))), d.id, d.title, d.body, d.price_display, d.selling_points_json,
+                   d.version_label, d.cover_layout_notes, d.generator_source, d.compliance_warnings_json, d.updated_at
+            FROM listing_drafts d
+            WHERE NOT EXISTS (SELECT 1 FROM listing_draft_revisions r WHERE r.draft_id = d.id)
+            """
+        )
         conn.execute(
             """
             INSERT OR IGNORE INTO collection_settings

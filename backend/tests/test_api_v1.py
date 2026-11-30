@@ -860,3 +860,156 @@ def test_v1_offline_capture_replay_keeps_observation_time(client, test_settings,
     assert board.run.id == day_two["result"]["run_id"]
     assert board.run.observed_at == "2026-11-30T01:00:00+00:00"
     assert board.data_status == "current"
+
+OFFER = {
+    "capabilities": ["文本生成"], "price_fen": 2900, "billing_unit": "每份",
+    "delivery_method": "下单后人工交付", "usage_limits": "每日 10 次",
+    "after_sales": "提供连接帮助", "publication_requirements_confirmed": True,
+}
+
+
+def draft_model(client, status="connected"):
+    model = client.post("/api/v1/models", json={
+        "name": "Alpha", "category": "llm", "integration_status": status,
+    }).json()
+    return f"/api/v1/models/{model['id']}"
+
+
+def test_v1_draft_retains_old_revision(client):
+    root = draft_model(client)
+    offer = client.put(f"{root}/offer", json=OFFER)
+    assert offer.status_code == 200
+    response = client.post(f"{root}/drafts", json={
+        "offer_revision_id": offer.json()["offer_revision_id"], "angle": "新手配置",
+    }, headers={"Idempotency-Key": "generate"})
+    job = await_job(client, response)
+    draft_id, base = job["result"]["draft_id"], job["result"]["revision_id"]
+    assert client.post(f"{root}/drafts", json={
+        "offer_revision_id": offer.json()["offer_revision_id"], "angle": "新手配置",
+    }, headers={"Idempotency-Key": "generate"}).json() == response.json()
+    path = f"/api/v1/drafts/{draft_id}"
+    before = client.get(path, params={"revision_id": base}).json()
+    assert "¥29.00" in before["description"]
+    edited = {"base_revision_id": base, "title": "Alpha 接入说明",
+              "description": "按交付方案提供连接帮助", "selling_points": ["连接帮助"]}
+    headers = {"Idempotency-Key": "save"}
+    saved = client.post(f"{path}/revisions", json=edited, headers=headers)
+    assert saved.status_code == 201, saved.text
+    assert client.post(f"{path}/revisions", json=edited, headers=headers).json() == saved.json()
+    assert client.get(path, params={"revision_id": base}).json() == before
+    assert client.post(f"{path}/revisions", json=edited).status_code == 409
+
+
+def test_v1_draft_requires_current_complete_connected_offer(client):
+    root = draft_model(client, status="not_connected")
+    offer = client.put(f"{root}/offer", json=OFFER).json()
+    assert client.post(f"{root}/drafts", json=offer).status_code == 409
+    client.patch(root, json={"integration_status": "connected"})
+    incomplete = client.put(f"{root}/offer", json={**OFFER, "billing_unit": ""}).json()
+    assert client.post(f"{root}/drafts", json=offer).status_code == 409
+    assert client.post(f"{root}/drafts", json=incomplete).status_code == 422
+
+
+def test_v1_draft_ai_cannot_replace_offer_facts_or_use_demo_evidence(test_settings):
+    from app.adapters.copywriter_base import GeneratedDraftResult
+
+    class FixedCopywriter:
+        def generate(self, payload):
+            assert payload.marketing_only
+            assert payload.price_tiers == "¥29.00"
+            assert "9900" in payload.price_band_summary
+            return GeneratedDraftResult(
+                title="Alpha ¥99", price_display="¥99", body="无限额度",
+                selling_points=["¥99 到手", "新手配置"], cover_layout_notes="¥99",
+                generator_source="fixed",
+            )
+
+    with TestClient(create_app(test_settings, copywriter=FixedCopywriter())) as client:
+        root = draft_model(client)
+        offer_id = client.put(f"{root}/offer", json=OFFER).json()["offer_revision_id"]
+        sample = csv_sample().replace(b"Example", b"Alpha").replace(b"2900", b"9900")
+        market = await_job(client, submit_import(client, "2026-11-01T01:00:00Z", sample, dataset="market"))
+        demo = await_job(client, submit_import(client, "2026-11-01T01:00:00Z", sample))
+        request = {"offer_revision_id": offer_id, "evidence_run_id": demo["result"]["run_id"]}
+        assert client.post(f"{root}/drafts", json=request).status_code == 404
+        request["evidence_run_id"] = market["result"]["run_id"]
+        job = await_job(client, client.post(f"{root}/drafts", json=request))
+        revision = client.get(f"/api/v1/drafts/{job['result']['draft_id']}").json()
+        assert revision["evidence_run_id"] == request["evidence_run_id"]
+        assert revision["offer_revision_id"] == offer_id
+        assert revision["price_display"] == "¥29.00"
+        assert "¥29.00" in revision["description"] and "¥99" not in revision["description"]
+        assert "¥99" not in revision["title"]
+        assert revision["selling_points"] == ["新手配置"]
+        assert revision["cover_layout_notes"] == ""
+        assert any("¥99" in text for text in revision["compliance_warnings"])
+
+
+@pytest.mark.parametrize("change", ["offer", "disconnect"])
+def test_v1_draft_revalidates_after_copywriter(test_settings, change):
+    from threading import Event
+
+    from app.adapters.openai_copywriter import LocalTemplateCopywriter
+
+    entered, proceed = Event(), Event()
+
+    class WaitingCopywriter:
+        def generate(self, payload):
+            entered.set()
+            assert proceed.wait(5)
+            return LocalTemplateCopywriter().generate(payload)
+
+    with TestClient(create_app(test_settings, copywriter=WaitingCopywriter())) as client:
+        root = draft_model(client)
+        offer_id = client.put(f"{root}/offer", json=OFFER).json()["offer_revision_id"]
+        headers = {"Idempotency-Key": "first"}
+        payload = {"offer_revision_id": offer_id}
+        response = client.post(f"{root}/drafts", json=payload, headers=headers)
+        try:
+            assert response.status_code == 202 and entered.wait(5)
+            if change == "offer":
+                assert client.put(f"{root}/offer", json={**OFFER, "price_fen": 0}).status_code == 200
+                error_code = "offer_revision_conflict"
+            else:
+                assert client.patch(root, json={"integration_status": "not_connected"}).status_code == 200
+                error_code = "model_not_connected"
+        finally:
+            proceed.set()
+        assert await_job(client, response, expected="failed")["error"]["code"] == error_code
+        assert client.get(f"{root}/drafts").json() == {"items": []}
+        assert client.post(f"{root}/drafts", json=payload, headers=headers).json() == response.json()
+        assert client.post(f"{root}/drafts", json={**payload, "angle": "新手"}, headers=headers).status_code == 409
+
+
+def test_v1_draft_migrates_current_legacy_copy_once(client, test_settings):
+    from app.db import init_db
+
+    root = draft_model(client)
+    model_id = int(root.rsplit("/", 1)[1])
+    with get_connection(test_settings.db_path) as conn:
+        draft_id = conn.execute(
+            """
+            INSERT INTO listing_drafts (
+                model_id, version_label, title, price_display, body, created_at, updated_at
+            ) VALUES (?, 'legacy', '旧标题', '未知', '仅保留当前旧内容', ?, ?)
+            """,
+            (model_id, "2026-11-01T01:00:00Z", "2026-11-02T01:00:00Z"),
+        ).lastrowid
+
+    init_db(test_settings.db_path)
+    path = f"/api/v1/drafts/{draft_id}"
+    before = client.get(path).json()
+    init_db(test_settings.db_path)
+    assert client.get(path).json() == before
+    assert before["offer_revision_id"] is None and before["evidence_run_id"] is None
+    assert before["description"] == "仅保留当前旧内容"
+    assert len(before["revisions"]) == 1
+
+    response = client.put(f"/api/drafts/{draft_id}", json={
+        "version_label": "legacy edited", "title": "新标题", "price_display": "未知", "body": "编辑后",
+    })
+    assert response.status_code == 200, response.text
+    after = client.get(path).json()
+    assert len(after["revisions"]) == 2
+    assert after["revisions"][0] == before["revisions"][0]
+    assert after["description"] == "编辑后"

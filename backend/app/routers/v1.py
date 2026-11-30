@@ -12,6 +12,7 @@ from fastapi import APIRouter, File, Form, Header, Query, Request, UploadFile
 
 from app.api_errors import ApiError, utc_timestamp
 from app.db import get_connection
+from app.routers.drafts import v1_router as draft_router
 from app.routers.models import v1_router as model_router
 from app.routers.opportunities import v1_router as evidence_router
 from app.schemas import CaptureRunV1, Dataset, ObservationV1
@@ -23,6 +24,7 @@ from app.services.normalization import normalize_term
 router = APIRouter(prefix="/api/v1")
 router.include_router(model_router)
 router.include_router(evidence_router)
+router.include_router(draft_router)
 MAX_IMPORT_BYTES = 16 * 1024 * 1024
 
 

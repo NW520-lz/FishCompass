@@ -33,6 +33,7 @@ class DraftGenerationInput:
     price_band_summary: str = ""
     cover_suggestions: list[str] = field(default_factory=list)
     angle_hint: str = ""
+    marketing_only: bool = False
 
 
 @dataclass(slots=True)

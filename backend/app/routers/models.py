@@ -5,10 +5,12 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.api_errors import ApiError
+from app.db import get_connection
 from app.schemas import (
-    ModelCreate, ModelCreateV1, ModelOut, ModelOutV1, ModelPatchV1, ModelReadinessOut,
+    ModelCreate, ModelCreateV1, ModelOfferV1, ModelOut, ModelOutV1, ModelPatchV1, ModelReadinessOut,
     ModelSamplesOut, ModelUpdate,
 )
+from app.services.draft_service import current_offer, get_offer, offer_missing, save_offer
 from app.services.ingestion_service import get_latest_success_run, get_run_by_id
 from app.services.matching_service import (
     create_model,
@@ -19,6 +21,7 @@ from app.services.matching_service import (
     match_observations_to_model,
     model_out_v1,
     model_id_number,
+    row_to_model,
     update_model,
 )
 from app.services.ranking_service import extract_competitor_insights
@@ -90,7 +93,14 @@ def get_model_samples(
 
 @v1_router.get("/models")
 def list_directory(request: Request) -> dict[str, list[ModelOutV1]]:
-    return {"items": [model_out_v1(model) for model in list_models(request.app.state.settings.db_path)]}
+    with get_connection(request.app.state.settings.db_path) as conn:
+        conn.execute("BEGIN")
+        items = []
+        for row in conn.execute("SELECT * FROM monitored_models ORDER BY id"):
+            offer = current_offer(conn, row["id"])
+            complete = offer is not None and not offer_missing(ModelOfferV1.model_validate_json(offer["offer_json"]))
+            items.append(model_out_v1(row_to_model(row), offer_complete=complete))
+    return {"items": items}
 
 
 @v1_router.post("/models", status_code=201)
@@ -110,4 +120,15 @@ def patch_directory_model(request: Request, model_id: str, payload: ModelPatchV1
         raise ApiError(409, "model_identity_conflict", str(exc)) from exc
     if model is None:
         raise ApiError(404, "model_not_found", "模型不存在")
-    return model_out_v1(model)
+    complete = get_offer(request.app.state.settings.db_path, model_number)["offer_complete"]
+    return model_out_v1(model, offer_complete=complete)
+
+
+@v1_router.get("/models/{model_id}/offer")
+def read_model_offer(request: Request, model_id: str) -> dict:
+    return get_offer(request.app.state.settings.db_path, model_id_number(model_id))
+
+
+@v1_router.put("/models/{model_id}/offer")
+def write_model_offer(request: Request, model_id: str, payload: ModelOfferV1) -> dict:
+    return save_offer(request.app.state.settings.db_path, model_id_number(model_id), payload)

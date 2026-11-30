@@ -2,8 +2,36 @@
 
 from __future__ import annotations
 
-from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from typing import Annotated, Literal
+from pydantic import BaseModel, Field, StringConstraints, field_validator
+
+
+OfferText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)]
+DraftText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+ResourceId = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+
+
+class ModelOfferV1(BaseModel):
+    capabilities: list[OfferText] = Field(default_factory=list, max_length=50)
+    price_fen: int | None = Field(default=None, strict=True, ge=0)
+    billing_unit: OfferText = ""
+    delivery_method: OfferText = ""
+    usage_limits: OfferText = ""
+    after_sales: OfferText = ""
+    publication_requirements_confirmed: bool = False
+
+
+class DraftGenerateV1(BaseModel):
+    offer_revision_id: ResourceId
+    evidence_run_id: ResourceId | None = None
+    angle: OfferText = ""
+
+
+class DraftRevisionCreateV1(BaseModel):
+    base_revision_id: ResourceId
+    title: DraftText
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100000)]
+    selling_points: list[DraftText] = Field(max_length=50)
 
 
 class ProductObservationOut(BaseModel):

@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
 from pathlib import Path
+from uuid import uuid4
 
+from app.api_errors import ApiError, response_timestamp
 from app.adapters.copywriter_base import (
     CopywriterAdapter,
     DraftGenerationInput,
+    SENSITIVE_REPLACEMENTS,
     scan_and_sanitize_sensitive_words,
 )
 from app.adapters.openai_copywriter import LocalTemplateCopywriter, OpenAICompatibleCopywriter
@@ -16,10 +21,14 @@ from app.schemas import (
     AiSettingsOut,
     AiSettingsUpdate,
     DraftCreateRequest,
+    DraftGenerateV1,
     DraftOut,
+    DraftRevisionCreateV1,
     DraftUpdateRequest,
+    ModelOfferV1,
 )
-from app.services.ingestion_service import get_latest_success_run
+from app.services.ingestion_service import get_latest_success_run, model_evidence_rows
+from app.services.jobs_service import Finalize, Job, JobQueue, json_payload, request_fingerprint
 from app.services.matching_service import get_model_by_id, get_run_observations, match_observations_to_model
 from app.services.ranking_service import extract_competitor_insights
 
@@ -80,6 +89,15 @@ def _get_raw_ai_config(db_path: Path) -> tuple[str, str, str, float]:
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT * FROM ai_settings WHERE id = 1").fetchone()
     return row["base_url"], row["api_key"], row["model_name"], float(row["temperature"])
+
+
+def configured_copywriter(db_path: Path) -> CopywriterAdapter:
+    base_url, api_key, model_name, temperature = _get_raw_ai_config(db_path)
+    if not api_key.strip():
+        return LocalTemplateCopywriter()
+    return OpenAICompatibleCopywriter(
+        base_url=base_url, api_key=api_key, model_name=model_name, temperature=temperature,
+    )
 
 
 def _row_to_draft(row) -> DraftOut:
@@ -191,19 +209,7 @@ def generate_listing_draft(
         angle_hint=angle_hint,
     )
 
-    if copywriter is None:
-        base_url, api_key, model_name, temperature = _get_raw_ai_config(db_path)
-        if api_key.strip():
-            copywriter = OpenAICompatibleCopywriter(
-                base_url=base_url,
-                api_key=api_key,
-                model_name=model_name,
-                temperature=temperature,
-            )
-        else:
-            copywriter = LocalTemplateCopywriter()
-
-    generated = copywriter.generate(payload)
+    generated = (copywriter or configured_copywriter(db_path)).generate(payload)
     chosen_version = version_label.strip() or _next_version_label(db_path, model_id)
     now = utc_now_iso()
 
@@ -231,6 +237,7 @@ def generate_listing_draft(
             ),
         )
         draft_id = int(cursor.lastrowid)
+        snapshot_draft(conn, draft_id)
 
     created = get_draft_by_id(db_path, draft_id)
     assert created is not None
@@ -273,6 +280,7 @@ def create_manual_draft(db_path: Path, model_id: int, payload: DraftCreateReques
             ),
         )
         draft_id = int(cursor.lastrowid)
+        snapshot_draft(conn, draft_id)
 
     created = get_draft_by_id(db_path, draft_id)
     assert created is not None
@@ -280,16 +288,28 @@ def create_manual_draft(db_path: Path, model_id: int, payload: DraftCreateReques
 
 
 def update_draft(db_path: Path, draft_id: int, payload: DraftUpdateRequest) -> DraftOut | None:
-    existing = get_draft_by_id(db_path, draft_id)
-    if existing is None:
-        return None
-
     title, w1 = scan_and_sanitize_sensitive_words(payload.title.strip())
     body, w2 = scan_and_sanitize_sensitive_words(payload.body.strip())
     cover, w3 = scan_and_sanitize_sensitive_words(payload.cover_layout_notes.strip())
     now = utc_now_iso()
 
     with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        revision = current_draft_revision(conn, draft_id)
+        if revision is None:
+            return None
+        offer_id = revision["offer_revision_id"]
+        price = payload.price_display.strip()
+        if offer_id is not None:
+            facts = ModelOfferV1.model_validate_json(conn.execute(
+                "SELECT offer_json FROM model_offer_revisions WHERE id = ?", (offer_id,),
+            ).fetchone()["offer_json"])
+            title = payload.title.strip()
+            body = append_delivery_facts(payload.body.strip(), facts)
+            price = display_price(facts)
+            cover = payload.cover_layout_notes.strip()
+            w1 = marketing_warnings(title, strip_delivery_facts(body, facts), *payload.selling_points, cover)
+            w2 = w3 = []
         conn.execute(
             """
             UPDATE listing_drafts
@@ -307,7 +327,7 @@ def update_draft(db_path: Path, draft_id: int, payload: DraftUpdateRequest) -> D
             (
                 payload.version_label.strip(),
                 title,
-                payload.price_display.strip(),
+                price,
                 body,
                 json.dumps(payload.selling_points, ensure_ascii=False),
                 cover,
@@ -317,11 +337,13 @@ def update_draft(db_path: Path, draft_id: int, payload: DraftUpdateRequest) -> D
                 draft_id,
             ),
         )
+        snapshot_draft(conn, draft_id, offer_id=offer_id, evidence_run_id=revision["evidence_run_id"])
     return get_draft_by_id(db_path, draft_id)
 
 
 def delete_draft(db_path: Path, draft_id: int) -> bool:
     with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         linked = conn.execute(
             "SELECT COUNT(*) FROM published_listings WHERE draft_id = ?",
             (draft_id,),
@@ -330,3 +352,368 @@ def delete_draft(db_path: Path, draft_id: int) -> bool:
             raise ValueError("该草稿已关联线上商品链接，无法直接删除")
         cur = conn.execute("DELETE FROM listing_drafts WHERE id = ?", (draft_id,))
         return cur.rowcount > 0
+
+
+def current_offer(conn: sqlite3.Connection, model_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM model_offer_revisions WHERE model_id = ? ORDER BY sequence DESC LIMIT 1",
+        (model_id,),
+    ).fetchone()
+
+
+def offer_missing(offer: ModelOfferV1) -> dict[str, str]:
+    fields = {
+        "capabilities": bool(offer.capabilities) and all(offer.capabilities),
+        "price_fen": offer.price_fen is not None,
+        "billing_unit": bool(offer.billing_unit),
+        "delivery_method": bool(offer.delivery_method),
+        "usage_limits": bool(offer.usage_limits),
+        "after_sales": bool(offer.after_sales),
+        "publication_requirements_confirmed": offer.publication_requirements_confirmed,
+    }
+    return {field: "请确认并填写" for field, present in fields.items() if not present}
+
+
+def require_model(conn: sqlite3.Connection, model_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM monitored_models WHERE id = ?", (model_id,)).fetchone()
+    if row is None:
+        raise ApiError(404, "model_not_found", "模型不存在")
+    return row
+
+
+def get_offer(db_path: Path, model_id: int) -> dict:
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        require_model(conn, model_id)
+        row = current_offer(conn, model_id)
+    if row is None:
+        return {"offer": None, "offer_revision_id": None, "offer_complete": False}
+    offer = ModelOfferV1.model_validate_json(row["offer_json"])
+    return {
+        "offer": offer.model_dump(), "offer_revision_id": row["id"],
+        "offer_complete": not offer_missing(offer), "created_at": row["created_at"],
+    }
+
+
+def save_offer(db_path: Path, model_id: int, offer: ModelOfferV1) -> dict:
+    revision_id, now = uuid4().hex, utc_now_iso()
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        require_model(conn, model_id)
+        conn.execute(
+            "INSERT INTO model_offer_revisions (id, model_id, offer_json, created_at) VALUES (?, ?, ?, ?)",
+            (revision_id, model_id, offer.model_dump_json(), now),
+        )
+    return {
+        "offer": offer.model_dump(), "offer_revision_id": revision_id,
+        "offer_complete": not offer_missing(offer), "created_at": now,
+    }
+
+
+def require_current_offer(
+    conn: sqlite3.Connection, model_id: int, offer_revision_id: str,
+) -> tuple[sqlite3.Row, ModelOfferV1]:
+    model = require_model(conn, model_id)
+    if not model["is_integrated"]:
+        raise ApiError(409, "model_not_connected", "模型尚未接入")
+    row = current_offer(conn, model_id)
+    if row is None or row["id"] != offer_revision_id:
+        raise ApiError(409, "offer_revision_conflict", "请保存并使用当前交付方案")
+    offer = ModelOfferV1.model_validate_json(row["offer_json"])
+    missing = offer_missing(offer)
+    if missing:
+        raise ApiError(422, "offer_incomplete", "请补全交付方案并确认发布条件", missing)
+    return model, offer
+
+
+def require_evidence(conn: sqlite3.Connection, model_id: int, evidence_id: str) -> list[sqlite3.Row]:
+    if not evidence_id.isascii() or not evidence_id.isdecimal() or not 0 < int(evidence_id) < 2**63:
+        raise ApiError(404, "evidence_not_found", "找不到该模型的市场证据")
+    run = conn.execute(
+        """
+        SELECT id FROM collection_runs
+        WHERE id = ? AND is_demo = 0 AND status = 'success' AND replayed_run_id IS NULL
+        """,
+        (int(evidence_id),),
+    ).fetchone()
+    if run is not None:
+        rows = model_evidence_rows(conn, run_id=run["id"], model_id=model_id, after_id=0, limit=200)
+        if rows:
+            return rows
+    raise ApiError(404, "evidence_not_found", "找不到该模型的市场证据")
+
+
+def request_draft(
+    queue: JobQueue, model_id: int, payload: DraftGenerateV1, key: str | None,
+) -> str:
+    route = f"/api/v1/models/{model_id}/drafts"
+    job_payload = {**payload.model_dump(), "model_id": model_id}
+    fingerprint = request_fingerprint(job_payload)
+    with get_connection(queue.db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if key is not None:
+            replay = queue.replay(conn, route=route, key=key, fingerprint=fingerprint)
+            if replay is not None:
+                return replay
+        require_current_offer(conn, model_id, payload.offer_revision_id)
+        if payload.evidence_run_id is not None:
+            require_evidence(conn, model_id, payload.evidence_run_id)
+        return queue.enqueue_in_transaction(
+            conn, "generate_draft", job_payload, route=route, key=key, fingerprint=fingerprint,
+        )
+
+
+def display_price(offer: ModelOfferV1) -> str:
+    assert offer.price_fen is not None
+    yuan, fen = divmod(offer.price_fen, 100)
+    return f"¥{yuan}.{fen:02d}"
+
+
+def render_delivery_facts(offer: ModelOfferV1) -> str:
+    return "\n".join([
+        "支持功能：" + "、".join(offer.capabilities),
+        f"售价：{display_price(offer)}（{offer.billing_unit}）",
+        f"交付方式：{offer.delivery_method}",
+        f"使用限制：{offer.usage_limits}",
+        f"售后：{offer.after_sales}",
+    ])
+
+
+def strip_delivery_facts(description: str, offer: ModelOfferV1) -> str:
+    facts = render_delivery_facts(offer)
+    return description.removesuffix(facts).rstrip()
+
+
+def append_delivery_facts(description: str, offer: ModelOfferV1) -> str:
+    prefix = strip_delivery_facts(description, offer)
+    facts = render_delivery_facts(offer)
+    return f"{prefix}\n\n{facts}" if prefix else facts
+
+
+CLAIM_RE = re.compile(
+    r"[$￥¥€₽£]|\d+(?:\.\d+)?\s*(?:元|块|分(?:钱|人民币)|%|折|次|天|小时|分钟|份|tokens?\b)"
+    r"|无限|不限(?:量|额|次)|永久免费|终身|包退|退款|即开即用|保证|官方授权",
+    re.IGNORECASE,
+)
+
+
+def marketing_warnings(*suggestions: str) -> list[str]:
+    warnings = []
+    for suggestion in suggestions:
+        if any(term in suggestion for term in SENSITIVE_REPLACEMENTS):
+            warnings.append(f"请核实发布条件并修改文案：{suggestion}")
+        elif CLAIM_RE.search(suggestion):
+            warnings.append(f"请移除独立报价或交付承诺，按交付事实区填写：{suggestion}")
+    return warnings
+
+
+def prepare_draft(
+    db_path: Path, job: Job, *, copywriter: CopywriterAdapter | None = None,
+) -> Finalize:
+    model_id = job.payload["model_id"]
+    offer_id = job.payload["offer_revision_id"]
+    evidence_id = job.payload["evidence_run_id"]
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        model, offer = require_current_offer(conn, model_id, offer_id)
+        evidence = require_evidence(conn, model_id, evidence_id) if evidence_id else []
+
+    prices = [row["price_fen"] for row in evidence if row["price_fen"] is not None]
+    payload = DraftGenerationInput(
+        model_name=model["name"], category=model["category"],
+        supported_features="、".join(offer.capabilities), billing_unit=offer.billing_unit,
+        price_tiers=display_price(offer), usage_limits=offer.usage_limits,
+        delivery_method=offer.delivery_method, after_sales_policy=offer.after_sales,
+        price_band_summary=f"样本标价 {min(prices)} 至 {max(prices)} 分" if prices else "",
+        angle_hint=job.payload["angle"], marketing_only=True,
+    )
+    try:
+        generated = (copywriter or configured_copywriter(db_path)).generate(payload)
+    except Exception as exc:
+        raise ApiError(503, "copywriter_unavailable", "文案生成服务暂不可用，请检查配置后重试") from exc
+    title = generated.title.strip()
+    suggestions = [point.strip() for point in generated.selling_points[:50] if point.strip()]
+    warnings = marketing_warnings(title, *suggestions)
+    if marketing_warnings(title) or not title:
+        title = f"{model['name']} 接入说明"
+    suggestions = [point for point in suggestions if not marketing_warnings(point)]
+    warnings.append("标题和营销表达需人工核对后再发布")
+
+    def finalize(conn: sqlite3.Connection) -> dict:
+        require_current_offer(conn, model_id, offer_id)
+        if evidence_id is not None:
+            require_evidence(conn, model_id, evidence_id)
+        now = utc_now_iso()
+        count = conn.execute("SELECT COUNT(*) FROM listing_drafts WHERE model_id = ?", (model_id,)).fetchone()[0]
+        draft_id = conn.execute(
+            """
+            INSERT INTO listing_drafts (
+                model_id, version_label, title, price_display, body, selling_points_json,
+                generator_source, compliance_warnings_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                model_id, f"v{count + 1}", title[:30], display_price(offer), render_delivery_facts(offer),
+                json_payload(suggestions), generated.generator_source, json_payload(warnings), now, now,
+            ),
+        ).lastrowid
+        revision_id = snapshot_draft(
+            conn, draft_id, offer_id=offer_id, evidence_run_id=int(evidence_id) if evidence_id else None,
+        )
+        return {"draft_id": str(draft_id), "revision_id": revision_id}
+
+    return finalize
+
+
+def snapshot_draft(
+    conn: sqlite3.Connection, draft_id: int, *,
+    offer_id: str | None = None, evidence_run_id: int | None = None,
+) -> str:
+    revision_id = uuid4().hex
+    conn.execute(
+        """
+        INSERT INTO listing_draft_revisions (
+            id, draft_id, offer_revision_id, evidence_run_id, title, description, price_display,
+            selling_points_json, version_label, cover_layout_notes, generator_source,
+            compliance_warnings_json, created_at
+        )
+        SELECT ?, id, ?, ?, title, body, price_display, selling_points_json, version_label,
+               cover_layout_notes, generator_source, compliance_warnings_json, updated_at
+        FROM listing_drafts WHERE id = ?
+        """,
+        (revision_id, offer_id, evidence_run_id, draft_id),
+    )
+    return revision_id
+
+
+def current_draft_revision(conn: sqlite3.Connection, draft_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM listing_draft_revisions WHERE draft_id = ? ORDER BY sequence DESC LIMIT 1",
+        (draft_id,),
+    ).fetchone()
+
+
+def get_draft_revision(conn: sqlite3.Connection, revision_id: str) -> sqlite3.Row:
+    """Return the exact saved version and its model ID for a publication transaction."""
+    row = conn.execute(
+        """
+        SELECT r.*, d.model_id, d.status
+        FROM listing_draft_revisions r JOIN listing_drafts d ON d.id = r.draft_id
+        WHERE r.id = ?
+        """,
+        (revision_id,),
+    ).fetchone()
+    if row is None:
+        raise ApiError(404, "draft_revision_not_found", "草稿修订不存在")
+    return row
+
+
+def revision_out(row: sqlite3.Row) -> dict:
+    return {
+        "draft_id": str(row["draft_id"]), "revision_id": row["id"],
+        "offer_revision_id": row["offer_revision_id"],
+        "evidence_run_id": str(row["evidence_run_id"]) if row["evidence_run_id"] is not None else None,
+        "title": row["title"], "description": row["description"], "price_display": row["price_display"],
+        "selling_points": json_loads_list(row["selling_points_json"]), "version_label": row["version_label"],
+        "cover_layout_notes": row["cover_layout_notes"], "generator_source": row["generator_source"],
+        "compliance_warnings": json_loads_list(row["compliance_warnings_json"]),
+        "created_at": response_timestamp(row["created_at"]),
+    }
+
+
+def read_draft(db_path: Path, draft_id: int, revision_id: str | None) -> dict:
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        latest = current_draft_revision(conn, draft_id)
+        if latest is None:
+            raise ApiError(404, "draft_not_found", "草稿不存在")
+        if revision_id is not None:
+            revision = get_draft_revision(conn, revision_id)
+            if revision["draft_id"] != draft_id:
+                raise ApiError(404, "draft_revision_not_found", "草稿修订不存在")
+            return revision_out(revision)
+        revisions = conn.execute(
+            "SELECT * FROM listing_draft_revisions WHERE draft_id = ? ORDER BY sequence",
+            (draft_id,),
+        ).fetchall()
+    return {
+        **revision_out(latest), "latest_revision_id": latest["id"],
+        "initial_revision_id": revisions[0]["id"], "revisions": [revision_out(row) for row in revisions],
+    }
+
+
+def model_drafts(db_path: Path, model_id: int) -> list[dict]:
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        require_model(conn, model_id)
+        rows = conn.execute(
+            """
+            SELECT r.*, (
+                SELECT first.id FROM listing_draft_revisions first
+                WHERE first.draft_id = d.id ORDER BY first.sequence LIMIT 1
+            ) AS initial_revision_id
+            FROM listing_drafts d JOIN listing_draft_revisions r ON r.sequence = (
+                SELECT MAX(latest.sequence) FROM listing_draft_revisions latest WHERE latest.draft_id = d.id
+            )
+            WHERE d.model_id = ?
+            ORDER BY d.updated_at DESC, d.id DESC
+            """,
+            (model_id,),
+        ).fetchall()
+    return [{
+        **revision_out(row), "latest_revision_id": row["id"], "initial_revision_id": row["initial_revision_id"],
+    } for row in rows]
+
+
+def save_draft_revision(
+    db_path: Path, draft_id: int, payload: DraftRevisionCreateV1, key: str | None,
+) -> dict:
+    fingerprint = request_fingerprint(payload.model_dump())
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if key is not None:
+            replay = conn.execute(
+                "SELECT * FROM draft_revision_idempotency WHERE draft_id = ? AND key = ?",
+                (draft_id, key),
+            ).fetchone()
+            if replay is not None:
+                if replay["fingerprint"] != fingerprint:
+                    raise ApiError(409, "idempotency_conflict", "此幂等键已用于不同的请求")
+                return revision_out(get_draft_revision(conn, replay["revision_id"]))
+        latest = current_draft_revision(conn, draft_id)
+        if latest is None:
+            raise ApiError(404, "draft_not_found", "草稿不存在")
+        if latest["id"] != payload.base_revision_id:
+            raise ApiError(409, "draft_revision_conflict", "请以最新修订为底稿保存")
+
+        offer_id = latest["offer_revision_id"]
+        description = payload.description
+        if offer_id is not None:
+            row = conn.execute("SELECT offer_json FROM model_offer_revisions WHERE id = ?", (offer_id,)).fetchone()
+            offer = ModelOfferV1.model_validate_json(row["offer_json"])
+            description = strip_delivery_facts(description, offer)
+        warnings = marketing_warnings(payload.title, description, *payload.selling_points)
+        if warnings:
+            raise ApiError(422, "draft_copy_needs_changes", "请修改文案中的报价、承诺或发布条件", {"copy": warnings})
+        if offer_id is not None:
+            description = append_delivery_facts(description, offer)
+        warnings = ["标题和营销表达需人工核对后再发布"]
+        conn.execute(
+            """
+            UPDATE listing_drafts SET title = ?, body = ?, selling_points_json = ?,
+                compliance_warnings_json = ?, updated_at = ? WHERE id = ?
+            """,
+            (
+                payload.title, description, json_payload(payload.selling_points),
+                json_payload(warnings), utc_now_iso(), draft_id,
+            ),
+        )
+        revision_id = snapshot_draft(
+            conn, draft_id, offer_id=offer_id, evidence_run_id=latest["evidence_run_id"],
+        )
+        if key is not None:
+            conn.execute(
+                "INSERT INTO draft_revision_idempotency VALUES (?, ?, ?, ?)",
+                (draft_id, key, fingerprint, revision_id),
+            )
+        return revision_out(get_draft_revision(conn, revision_id))
