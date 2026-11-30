@@ -1,0 +1,236 @@
+export interface ProductObservation {
+  id: number;
+  run_id: number;
+  item_id: string;
+  title: string;
+  url: string;
+  seller_id: string | null;
+  seller_name: string | null;
+  price: number | null;
+  want_count: number | null;
+  view_count: number | null;
+  source: string;
+  is_demo: boolean;
+  matched_keywords: string[];
+  observed_at: string;
+}
+
+export interface ProductSummary {
+  item_id: string;
+  latest_title: string;
+  latest_url: string;
+  latest_seller_id: string | null;
+  latest_seller_name: string | null;
+  latest_price: number | null;
+  latest_want_count: number | null;
+  latest_view_count: number | null;
+  latest_source: string;
+  is_demo: boolean;
+  first_observed_at: string;
+  last_observed_at: string;
+  observation_count: number;
+  matched_keywords: string[];
+}
+
+export interface CollectionRun {
+  id: number;
+  trigger_type: string;
+  source: string;
+  is_demo: boolean;
+  status: string;
+  started_at: string;
+  finished_at: string;
+  total_received: number;
+  unique_items_count: number;
+  new_observations_count: number;
+  error_message: string | null;
+}
+
+export interface ImportResult {
+  run: CollectionRun | null;
+  duplicate_skipped: boolean;
+  total_received: number;
+  unique_items_count: number;
+  new_observations_count: number;
+  message: string;
+}
+
+export interface ModelReadiness {
+  ready: boolean;
+  is_integrated: boolean;
+  missing_items: string[];
+}
+
+export interface MonitoredModel {
+  id: number;
+  name: string;
+  category: 'llm' | 'video' | 'other';
+  aliases: string[];
+  keywords: string[];
+  is_integrated: boolean;
+  supported_features: string;
+  billing_unit: string;
+  price_tiers: string;
+  usage_limits: string;
+  delivery_method: string;
+  after_sales_policy: string;
+  category_permission_confirmed: boolean;
+  resale_eligibility_confirmed: boolean;
+  notes: string;
+  readiness: ModelReadiness;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ModelPayload {
+  name: string;
+  category: 'llm' | 'video' | 'other';
+  aliases: string[];
+  keywords: string[];
+  is_integrated: boolean;
+  supported_features: string;
+  billing_unit: string;
+  price_tiers: string;
+  usage_limits: string;
+  delivery_method: string;
+  after_sales_policy: string;
+  category_permission_confirmed: boolean;
+  resale_eligibility_confirmed: boolean;
+  notes: string;
+}
+
+export interface CompetitorInsights {
+  top_keywords: string[];
+  selling_points: string[];
+  price_bands: Array<{ band: string; count: number }>;
+  cover_suggestions: string[];
+}
+
+export interface OpportunityEntry {
+  rank: number | null;
+  model_id: number;
+  model_name: string;
+  category: string;
+  is_integrated: boolean;
+  readiness_ready: boolean;
+  qualified: boolean;
+  reasons: string[];
+  is_sample_stats: boolean;
+  unique_seller_count: number;
+  valid_sample_count: number;
+  total_matched_count: number;
+  total_want_count: number | null;
+  avg_want_count: number | null;
+  price_min: number | null;
+  price_max: number | null;
+  price_median: number | null;
+  missing_seller_count: number;
+  missing_want_count: number;
+  missing_price_count: number;
+  has_demo_data: boolean;
+  top_keywords: string[];
+  sample_preview: ProductObservation[];
+}
+
+export interface CollectionStatus {
+  last_success_run: CollectionRun | null;
+  latest_run: CollectionRun | null;
+  latest_failed: boolean;
+  latest_failure_message: string | null;
+  latest_failure_at: string | null;
+  is_stale: boolean;
+  stale_reason: string | null;
+  next_scheduled_at: string | null;
+}
+
+export interface OpportunityBoard {
+  run: CollectionRun | null;
+  status: CollectionStatus;
+  thresholds: { min_valid_samples: number; min_total_wants: number };
+  ranked: OpportunityEntry[];
+  observation_zone: OpportunityEntry[];
+}
+
+export interface ModelSamplesResponse {
+  model: MonitoredModel;
+  run: CollectionRun | null;
+  samples: ProductObservation[];
+  insights: CompetitorInsights;
+}
+
+export interface CollectionSettings {
+  enabled: boolean;
+  daily_time: string;
+  timezone: string;
+  adapter_type: string;
+  active_fixture: string;
+  stale_hours: number;
+  last_scheduled_date: string | null;
+  updated_at: string;
+  next_scheduled_at: string | null;
+}
+
+export interface AiSettings {
+  base_url: string;
+  api_key_configured: boolean;
+  api_key_masked: string;
+  model_name: string;
+  temperature: number;
+  updated_at: string;
+}
+
+export interface ListingDraft {
+  id: number;
+  model_id: number;
+  model_name: string;
+  version_label: string;
+  title: string;
+  price_display: string;
+  body: string;
+  selling_points: string[];
+  cover_layout_notes: string;
+  generator_source: string;
+  compliance_warnings: string[];
+  status: 'draft' | 'published' | 'archived';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublishedListing {
+  id: number;
+  draft_id: number;
+  model_id: number;
+  model_name: string;
+  xianyu_url: string;
+  draft_title_snapshot: string;
+  draft_version_snapshot: string;
+  published_at: string;
+  status: 'active' | 'paused' | 'ended';
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DailyMetric {
+  id: number;
+  listing_id: number;
+  record_date: string;
+  day_index: number;
+  views: number | null;
+  wants: number | null;
+  valid_inquiries: number | null;
+  notes: string;
+  updated_at: string;
+}
+
+export interface ListingComparisonRow {
+  listing: PublishedListing;
+  elapsed_days_7d: number;
+  recorded_days_7d: number;
+  window_complete: boolean;
+  views_7d: number | null;
+  wants_7d: number | null;
+  valid_inquiries_7d: number | null;
+  latest_record_date: string | null;
+  daily_metrics: DailyMetric[];
+}

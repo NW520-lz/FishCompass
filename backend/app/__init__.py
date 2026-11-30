@@ -1,0 +1,1 @@
+"""FishCompass backend application package."""

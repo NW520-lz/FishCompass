@@ -1,0 +1,7 @@
+item_id,title,url,seller_id,seller_name,price,want_count,view_count,source,observed_at,matched_keywords,is_demo
+csv-item-01,Claude Code 开发者中转 API Key 按量直连,https://www.goofish.com/item?id=csv-item-01,csv_seller_a,星图接口,29.0,15,320,csv_import,2026-11-28T10:00:00+08:00,"Claude Code,Claude中转",false
+csv-item-01,Claude Code 开发者中转 API Key 按量直连,https://www.goofish.com/item?id=csv-item-01,csv_seller_a,星图接口,29.0,15,320,csv_import,2026-11-28T10:00:00+08:00,Claude接口,false
+csv-item-02,Claude Code 体验号（真实零想要与零浏览示例）,https://www.goofish.com/item?id=csv-item-02,csv_seller_b,零号铺子,9.9,0,0,csv_import,2026-11-28T10:00:00+08:00,Claude Code,false
+csv-item-03,Seedance 2.0 视频生成官转接口（缺想要与浏览示例）,https://www.goofish.com/item?id=csv-item-03,csv_seller_c,视频工场,39.0,,,csv_import,2026-11-28T10:00:00+08:00,Seedance,false
+csv-item-04,Seedance 视频额度 高并发稳定接口,https://www.goofish.com/item?id=csv-item-04,csv_seller_d,算力集市,49.0,22,410,csv_import,2026-11-28T10:00:00+08:00,Seedance API,false
+csv-item-05,DeepSeek R1 满血版高并发 API 开发者额度,https://www.goofish.com/item?id=csv-item-05,csv_seller_e,极速模型站,19.9,18,260,csv_import,2026-11-28T10:00:00+08:00,DeepSeek R1,false

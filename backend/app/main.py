@@ -1,0 +1,103 @@
+"""FastAPI application factory, lifespan scheduler, and SPA fallback serving."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.config import Settings
+from app.db import init_db
+from app.routers import collections, drafts, listings, models, opportunities, samples
+from app.services.scheduler_service import run_scheduler_tick
+
+logger = logging.getLogger(__name__)
+
+
+async def _scheduler_loop(settings: Settings) -> None:
+    while True:
+        try:
+            run_scheduler_tick(settings.db_path, settings.fixtures_dir)
+        except Exception:
+            logger.exception("Scheduled collection tick failed unexpectedly")
+        await asyncio.sleep(max(5, settings.scheduler_poll_seconds))
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    app_settings = settings or Settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        init_db(
+            app_settings.db_path,
+            default_ai_base_url=app_settings.openai_base_url,
+            default_ai_key=app_settings.openai_api_key,
+            default_ai_model=app_settings.openai_model,
+        )
+        scheduler_task: asyncio.Task | None = None
+        if app_settings.enable_scheduler:
+            scheduler_task = asyncio.create_task(_scheduler_loop(app_settings))
+        try:
+            yield
+        finally:
+            if scheduler_task is not None:
+                scheduler_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await scheduler_task
+
+    app = FastAPI(
+        title="FishCompass API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.settings = app_settings
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.include_router(samples.router)
+    app.include_router(models.router)
+    app.include_router(opportunities.router)
+    app.include_router(collections.router)
+    app.include_router(drafts.router)
+    app.include_router(listings.router)
+
+    dist_dir: Path = app_settings.frontend_dist_dir
+    if dist_dir.is_dir():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        index_html = dist_dir / "index.html"
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str):
+            if full_path.startswith("api/") or full_path == "api":
+                raise HTTPException(status_code=404, detail="API route not found")
+            candidate = (dist_dir / full_path).resolve()
+            if full_path and candidate.is_file() and candidate.is_relative_to(dist_dir.resolve()):
+                return FileResponse(str(candidate))
+            if index_html.is_file():
+                return FileResponse(str(index_html))
+            raise HTTPException(status_code=404, detail="Frontend bundle not built")
+
+    return app
+
+
+app = create_app()
