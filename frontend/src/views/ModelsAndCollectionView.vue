@@ -6,6 +6,7 @@ import {
   CalendarClock,
   CheckCircle2,
   ExternalLink,
+  Eye,
   History,
   Plus,
   RefreshCw,
@@ -19,8 +20,11 @@ import type {
   CaptureRunV1,
   CollectionSettings,
   Dataset,
-  ModelPayload,
-  MonitoredModel,
+  IntegrationStatus,
+  ModelCategoryV1,
+  ModelCreateV1,
+  ModelPatchV1,
+  ModelV1,
   ObservationV1,
   V1Job,
 } from '@/types/api';
@@ -50,27 +54,64 @@ watch(
 function setTab(tab: TabKey) {
   activeTab.value = tab;
   void router.replace({ path: '/models', query: { tab } });
+  if (tab === 'models') {
+    void loadModelsDirectory()
+      .then(() => refreshEvidenceRuns(false))
+      .then(() => loadModelEvidence(false));
+  }
+}
+
+function formatApiError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && err.fields && Object.keys(err.fields).length) {
+    const detail = Object.entries(err.fields)
+      .map(([k, v]) => `${k}: ${String(v)}`)
+      .join('；');
+    return `${err.message}（${detail}）`;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
+function categoryLabel(category: ModelV1['category']): string {
+  if (category === 'llm') return '大模型';
+  if (category === 'video_generation') return '视频生成';
+  return '其他';
+}
+
+function integrationLabel(status: IntegrationStatus): string {
+  return status === 'connected' ? '已接入' : '未接入';
 }
 
 // --- Models State ---
-const models = ref<MonitoredModel[]>([]);
-const editingModelId = ref<number | null>(null);
+const models = ref<ModelV1[]>([]);
+const editingModelId = ref<string | null>(null);
 const modelForm = reactive({
   name: '',
-  category: 'llm' as 'llm' | 'video' | 'other',
+  category: 'llm' as ModelCategoryV1 | 'other',
   aliasesText: '',
   keywordsText: '',
-  is_integrated: false,
-  supported_features: '',
-  billing_unit: '',
-  price_tiers: '',
-  usage_limits: '',
-  delivery_method: '',
-  after_sales_policy: '',
-  category_permission_confirmed: false,
-  resale_eligibility_confirmed: false,
-  notes: '',
+  monitoring_enabled: false,
+  integration_status: 'not_connected' as IntegrationStatus,
 });
+
+// --- Pinned Model Evidence State ---
+const evidenceDataset = ref<Dataset>('market');
+const evidenceRuns = ref<CaptureRunV1[]>([]);
+const selectedEvidenceModelId = ref<string | null>(null);
+const selectedEvidenceRunId = ref<string>('');
+const evidenceItems = ref<ObservationV1[]>([]);
+const evidenceNextCursor = ref<string | null>(null);
+const evidenceLoading = ref(false);
+const evidenceError = ref('');
+
+const selectedEvidenceModel = computed(
+  () => models.value.find((m) => m.id === selectedEvidenceModelId.value) ?? null
+);
+const selectedEvidenceRun = computed(
+  () => evidenceRuns.value.find((r) => r.id === selectedEvidenceRunId.value) ?? null
+);
+const hasSucceededEvidenceRun = computed(() =>
+  evidenceRuns.value.some((run) => run.status === 'succeeded')
+);
 
 function splitCommaTerms(raw: string): string[] {
   return raw
@@ -85,77 +126,156 @@ function resetModelForm() {
   modelForm.category = 'llm';
   modelForm.aliasesText = '';
   modelForm.keywordsText = '';
-  modelForm.is_integrated = false;
-  modelForm.supported_features = '';
-  modelForm.billing_unit = '';
-  modelForm.price_tiers = '';
-  modelForm.usage_limits = '';
-  modelForm.delivery_method = '';
-  modelForm.after_sales_policy = '';
-  modelForm.category_permission_confirmed = false;
-  modelForm.resale_eligibility_confirmed = false;
-  modelForm.notes = '';
+  modelForm.monitoring_enabled = false;
+  modelForm.integration_status = 'not_connected';
 }
 
-function editModel(m: MonitoredModel) {
+function editModel(m: ModelV1) {
   editingModelId.value = m.id;
   modelForm.name = m.name;
   modelForm.category = m.category;
   modelForm.aliasesText = m.aliases.join(', ');
   modelForm.keywordsText = m.keywords.join(', ');
-  modelForm.is_integrated = m.is_integrated;
-  modelForm.supported_features = m.supported_features;
-  modelForm.billing_unit = m.billing_unit;
-  modelForm.price_tiers = m.price_tiers;
-  modelForm.usage_limits = m.usage_limits;
-  modelForm.delivery_method = m.delivery_method;
-  modelForm.after_sales_policy = m.after_sales_policy;
-  modelForm.category_permission_confirmed = m.category_permission_confirmed;
-  modelForm.resale_eligibility_confirmed = m.resale_eligibility_confirmed;
-  modelForm.notes = m.notes;
+  modelForm.monitoring_enabled = m.monitoring_enabled;
+  modelForm.integration_status = m.integration_status;
+  void selectEvidenceModel(m.id);
 }
 
-async function saveModel() {
-  const payload: ModelPayload = {
-    name: modelForm.name.trim(),
-    category: modelForm.category,
-    aliases: splitCommaTerms(modelForm.aliasesText),
-    keywords: splitCommaTerms(modelForm.keywordsText),
-    is_integrated: modelForm.is_integrated,
-    supported_features: modelForm.supported_features,
-    billing_unit: modelForm.billing_unit,
-    price_tiers: modelForm.price_tiers,
-    usage_limits: modelForm.usage_limits,
-    delivery_method: modelForm.delivery_method,
-    after_sales_policy: modelForm.after_sales_policy,
-    category_permission_confirmed: modelForm.category_permission_confirmed,
-    resale_eligibility_confirmed: modelForm.resale_eligibility_confirmed,
-    notes: modelForm.notes,
-  };
-  try {
-    if (editingModelId.value) {
-      await api.updateModel(editingModelId.value, payload);
-      push('模型配置已更新', 'success');
+async function refreshEvidenceRuns(preferAutoDataset = false) {
+  const runsRes = await api.getCaptureRunsV1(evidenceDataset.value);
+  if (preferAutoDataset && !runsRes.items.length) {
+    const fallbackDataset: Dataset = evidenceDataset.value === 'market' ? 'demo' : 'market';
+    const fallbackRes = await api.getCaptureRunsV1(fallbackDataset);
+    if (fallbackRes.items.length) {
+      evidenceDataset.value = fallbackDataset;
+      evidenceRuns.value = fallbackRes.items;
     } else {
-      await api.createModel(payload);
-      push('已新增监控模型', 'success');
+      evidenceRuns.value = runsRes.items;
     }
-    resetModelForm();
-    models.value = await api.getModels();
-  } catch (err) {
-    push(err instanceof Error ? err.message : '保存模型失败', 'error');
+  } else {
+    evidenceRuns.value = runsRes.items;
+  }
+
+  if (
+    selectedEvidenceRunId.value &&
+    !evidenceRuns.value.some((run) => run.id === selectedEvidenceRunId.value)
+  ) {
+    selectedEvidenceRunId.value = '';
+  }
+  if (!selectedEvidenceRunId.value && !hasSucceededEvidenceRun.value) {
+    const partialWithObs = evidenceRuns.value.find((run) => run.observation_count > 0);
+    if (partialWithObs) {
+      selectedEvidenceRunId.value = partialWithObs.id;
+    }
   }
 }
 
-async function removeModel(m: MonitoredModel) {
+async function loadModelEvidence(append = false) {
+  if (!selectedEvidenceModelId.value) {
+    evidenceItems.value = [];
+    evidenceNextCursor.value = null;
+    evidenceError.value = '';
+    return;
+  }
+  evidenceLoading.value = true;
+  evidenceError.value = '';
+  try {
+    const res = await api.getModelEvidenceV1(selectedEvidenceModelId.value, {
+      run_id: selectedEvidenceRunId.value || undefined,
+      dataset: evidenceDataset.value,
+      limit: 20,
+      cursor: append && evidenceNextCursor.value ? evidenceNextCursor.value : undefined,
+    });
+    evidenceItems.value = append ? [...evidenceItems.value, ...res.items] : res.items;
+    evidenceNextCursor.value = res.next_cursor;
+  } catch (err) {
+    evidenceError.value = formatApiError(err, '加载模型固定证据失败');
+    if (!append) {
+      evidenceItems.value = [];
+      evidenceNextCursor.value = null;
+    }
+  } finally {
+    evidenceLoading.value = false;
+  }
+}
+
+async function selectEvidenceModel(modelId: string) {
+  selectedEvidenceModelId.value = modelId;
+  await refreshEvidenceRuns(false);
+  await loadModelEvidence(false);
+}
+
+async function switchEvidenceDataset(dataset: Dataset) {
+  if (evidenceDataset.value === dataset) return;
+  evidenceDataset.value = dataset;
+  selectedEvidenceRunId.value = '';
+  await refreshEvidenceRuns(false);
+  await loadModelEvidence(false);
+}
+
+async function loadModelsDirectory() {
+  const res = await api.getModelsV1();
+  models.value = res.items;
+  if (
+    selectedEvidenceModelId.value &&
+    !models.value.some((m) => m.id === selectedEvidenceModelId.value)
+  ) {
+    selectedEvidenceModelId.value = null;
+  }
+  if (!selectedEvidenceModelId.value && models.value.length) {
+    selectedEvidenceModelId.value = models.value[0].id;
+  }
+}
+
+async function saveModel() {
+  const name = modelForm.name.trim();
+  const aliases = splitCommaTerms(modelForm.aliasesText);
+  const keywords = splitCommaTerms(modelForm.keywordsText);
+  try {
+    let saved: ModelV1;
+    if (editingModelId.value) {
+      const patch: ModelPatchV1 = {
+        name,
+        aliases,
+        keywords,
+        monitoring_enabled: modelForm.monitoring_enabled,
+        integration_status: modelForm.integration_status,
+      };
+      if (modelForm.category !== 'other') {
+        patch.category = modelForm.category;
+      }
+      saved = await api.patchModelV1(editingModelId.value, patch);
+      push('模型配置已更新', 'success');
+    } else {
+      const createPayload: ModelCreateV1 = {
+        name,
+        category: modelForm.category === 'other' ? 'llm' : modelForm.category,
+        aliases,
+        keywords,
+        monitoring_enabled: modelForm.monitoring_enabled,
+        integration_status: modelForm.integration_status,
+      };
+      saved = await api.createModelV1(createPayload);
+      push('已新增监控模型', 'success');
+    }
+    resetModelForm();
+    await loadModelsDirectory();
+    await selectEvidenceModel(saved.id);
+  } catch (err) {
+    push(formatApiError(err, '保存模型失败'), 'error');
+  }
+}
+
+async function removeModel(m: ModelV1) {
   if (!window.confirm(`确定删除监控模型「${m.name}」吗？关联草稿也会被删除。`)) return;
   try {
-    await api.deleteModel(m.id);
+    await api.deleteModel(Number(m.id));
     push(`已删除模型 ${m.name}`, 'info');
     if (editingModelId.value === m.id) resetModelForm();
-    models.value = await api.getModels();
+    await loadModelsDirectory();
+    await loadModelEvidence(false);
   } catch (err) {
-    push(err instanceof Error ? err.message : '删除失败', 'error');
+    push(formatApiError(err, '删除失败'), 'error');
   }
 }
 
@@ -267,7 +387,10 @@ async function triggerNow(fixtureName: string, simulateFailure = false) {
     activeDataset.value = 'demo';
     selectedRunId.value = res.run ? String(res.run.id) : null;
     itemLookupMode.value = false;
-    await Promise.all([loadCollectionTab(), loadProductsTab()]);
+    evidenceDataset.value = 'demo';
+    selectedEvidenceRunId.value = res.run ? String(res.run.id) : '';
+    await Promise.all([loadCollectionTab(), loadProductsTab(), refreshEvidenceRuns(false)]);
+    await loadModelEvidence(false);
     emit('status-changed');
   } catch (err) {
     push(err instanceof Error ? err.message : '执行采集失败', 'error');
@@ -342,17 +465,13 @@ async function handleImportUpload() {
     activeDataset.value = importDataset.value;
     selectedRunId.value = runId ?? null;
     itemLookupMode.value = false;
-    await Promise.all([loadCollectionTab(), loadProductsTab()]);
+    evidenceDataset.value = importDataset.value;
+    selectedEvidenceRunId.value = runId ?? '';
+    await Promise.all([loadCollectionTab(), loadProductsTab(), refreshEvidenceRuns(false)]);
+    await loadModelEvidence(false);
     emit('status-changed');
   } catch (err) {
-    if (err instanceof ApiError && err.fields && Object.keys(err.fields).length) {
-      const detail = Object.entries(err.fields)
-        .map(([k, v]) => `${k}: ${String(v)}`)
-        .join('；');
-      push(`${err.message}（${detail}）`, 'error');
-    } else {
-      push(err instanceof Error ? err.message : '导入失败', 'error');
-    }
+    push(formatApiError(err, '导入失败'), 'error');
   } finally {
     busyCollection.value = false;
   }
@@ -450,15 +569,17 @@ async function toggleSampleHistory(obs: ObservationV1) {
 }
 
 onMounted(async () => {
-  models.value = await api.getModels();
+  await loadModelsDirectory();
   const marketRuns = await api.getCaptureRunsV1('market');
   if (!marketRuns.items.length) {
     const demoRuns = await api.getCaptureRunsV1('demo');
     if (demoRuns.items.length) {
       activeDataset.value = 'demo';
+      evidenceDataset.value = 'demo';
     }
   }
-  await Promise.all([loadCollectionTab(), loadProductsTab()]);
+  await Promise.all([loadCollectionTab(), loadProductsTab(), refreshEvidenceRuns(false)]);
+  await loadModelEvidence(false);
 });
 </script>
 
@@ -468,7 +589,7 @@ onMounted(async () => {
       <div>
         <h1 class="page-title">模型与采集设置</h1>
         <p class="page-subtitle">
-          维护模型别名/搜索词、我方交付规格与合规确认；配置每日采集调度并导入、排查商品样本。
+          维护模型别名/搜索词、接入状态与监控开关，并在固定批次中核对归类证据未串词；配置每日采集调度并导入、排查商品样本。
         </p>
       </div>
       <div class="tab-bar" role="tablist">
@@ -499,177 +620,314 @@ onMounted(async () => {
       </div>
     </header>
 
-    <!-- TAB 1: Models & Readiness -->
-    <section v-if="activeTab === 'models'" class="models-grid">
+    <!-- TAB 1: Models & Pinned Evidence -->
+    <section v-if="activeTab === 'models'" class="stack-md">
+      <div class="models-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">已登记监控模型</h2>
+            <button type="button" class="btn btn-sm" @click="resetModelForm">
+              <Plus :size="14" />
+              新建模型
+            </button>
+          </div>
+          <div v-if="!models.length" class="panel-body">
+            <p class="muted-text">尚未添加任何模型，请在右侧表单创建，或先去机会榜加载演示数据。</p>
+          </div>
+          <div v-else class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>模型与归类词</th>
+                  <th>分类 / 接入 / 监控</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="m in models"
+                  :key="m.id"
+                  :class="{ 'row-selected': m.id === selectedEvidenceModelId }"
+                >
+                  <td>
+                    <div class="row-wrap">
+                      <strong>{{ m.name }}</strong>
+                      <span class="badge badge-neutral">
+                        {{ categoryLabel(m.category) }}
+                      </span>
+                    </div>
+                    <div class="muted-text" style="margin-top: 4px">
+                      别名（识别用）：{{ m.aliases.join(' / ') || '无' }}
+                    </div>
+                    <div class="muted-text" style="margin-top: 2px">
+                      搜索词（采样用）：{{ m.keywords.join(' / ') || '无' }}
+                    </div>
+                  </td>
+                  <td>
+                    <div class="row-wrap">
+                      <span
+                        class="badge"
+                        :class="m.integration_status === 'connected' ? 'badge-success' : 'badge-neutral'"
+                      >
+                        {{ integrationLabel(m.integration_status) }}
+                      </span>
+                      <span
+                        class="badge"
+                        :class="m.monitoring_enabled ? 'badge-info' : 'badge-neutral'"
+                      >
+                        {{ m.monitoring_enabled ? '已启用监控' : '已停用监控' }}
+                      </span>
+                      <span
+                        v-if="m.offer_complete"
+                        class="badge badge-success"
+                      >
+                        <CheckCircle2 :size="12" />
+                        交付方案完整
+                      </span>
+                      <span v-else class="badge badge-warning">
+                        交付方案待补
+                      </span>
+                    </div>
+                  </td>
+                  <td>
+                    <div class="row-wrap">
+                      <button type="button" class="btn btn-sm" @click="editModel(m)">编辑</button>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        @click="selectEvidenceModel(m.id)"
+                      >
+                        <Eye :size="13" />
+                        样本
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        aria-label="删除模型"
+                        @click="removeModel(m)"
+                      >
+                        <Trash2 :size="13" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <form class="panel panel-body stack-md" @submit.prevent="saveModel">
+          <div class="row-wrap" style="justify-content: space-between">
+            <h2 class="panel-title">{{ editingModelId ? '编辑监控模型' : '新增监控模型' }}</h2>
+            <button v-if="editingModelId" type="button" class="btn btn-ghost btn-sm" @click="resetModelForm">
+              取消编辑
+            </button>
+          </div>
+
+          <div class="two-col">
+            <div>
+              <label class="field-label">模型名称 *</label>
+              <input v-model="modelForm.name" class="input" required placeholder="例如：Claude Code" />
+            </div>
+            <div>
+              <label class="field-label">模型分类</label>
+              <select v-model="modelForm.category" class="select">
+                <option value="llm">大模型 (llm)</option>
+                <option value="video_generation">视频生成 (video_generation)</option>
+                <option v-if="modelForm.category === 'other'" value="other" disabled>其他（历史分类）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div>
+              <label class="field-label">接入状态</label>
+              <select v-model="modelForm.integration_status" class="select">
+                <option value="not_connected">未接入（仅监控观察）</option>
+                <option value="connected">已接入（可准备试卖）</option>
+              </select>
+            </div>
+            <div style="display: flex; align-items: flex-end; padding-bottom: 6px">
+              <label class="check-row">
+                <input v-model="modelForm.monitoring_enabled" type="checkbox" />
+                <span><strong>启用监控</strong>（至少填 1 个搜索词）</span>
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <label class="field-label">模型别名（逗号或换行分隔，用于识别标题归类）</label>
+            <input
+              v-model="modelForm.aliasesText"
+              class="input"
+              placeholder="例如：Claude, Claude API, Anthropic Claude"
+            />
+            <div class="muted-text" style="margin-top: 4px">
+              仅标题命中模型名或别名时才归入证据；重叠命中取更长词，可同时命中多个独立名称。
+            </div>
+          </div>
+
+          <div>
+            <label class="field-label">监控搜索词（逗号或换行分隔，仅用于扩大采样范围）</label>
+            <input
+              v-model="modelForm.keywordsText"
+              class="input"
+              placeholder="例如：推理 API, Claude中转, Claude接口"
+            />
+            <div class="muted-text" style="margin-top: 4px">
+              不同模型可共用搜索词；仅标题命中搜索词不会自动归入本模型证据。
+            </div>
+          </div>
+
+          <button type="submit" class="btn btn-primary">
+            <Save :size="14" />
+            {{ editingModelId ? '保存模型修改' : '创建监控模型' }}
+          </button>
+        </form>
+      </div>
+
       <div class="panel">
         <div class="panel-header">
-          <h2 class="panel-title">已登记监控模型</h2>
-          <button type="button" class="btn btn-sm" @click="resetModelForm">
-            <Plus :size="14" />
-            新建模型
-          </button>
+          <div class="row-wrap">
+            <h2 class="panel-title">固定批次证据抽检</h2>
+            <span v-if="selectedEvidenceModel" class="badge badge-info">
+              当前模型：{{ selectedEvidenceModel.name }}
+            </span>
+          </div>
+          <div class="row-wrap">
+            <div class="tab-bar" role="group" aria-label="证据抽检数据分区">
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: evidenceDataset === 'market' }"
+                @click="switchEvidenceDataset('market')"
+              >
+                市场样本
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: evidenceDataset === 'demo' }"
+                @click="switchEvidenceDataset('demo')"
+              >
+                演示数据
+              </button>
+            </div>
+            <select
+              v-model="selectedEvidenceModelId"
+              class="select"
+              style="min-width: 190px; width: auto"
+              aria-label="选择模型查看证据"
+              @change="loadModelEvidence(false)"
+            >
+              <option v-if="!models.length" :value="null">暂无模型</option>
+              <option v-for="m in models" :key="m.id" :value="m.id">
+                {{ m.name }}（{{ integrationLabel(m.integration_status) }}）
+              </option>
+            </select>
+            <select
+              v-model="selectedEvidenceRunId"
+              class="select"
+              style="min-width: 260px; width: auto"
+              aria-label="选择固定证据批次"
+              @change="loadModelEvidence(false)"
+            >
+              <option value="">最新完整成功批次（默认）</option>
+              <option v-for="r in evidenceRuns" :key="r.id" :value="r.id">
+                #{{ r.id }} · {{ runStatusMeta(r.status).label }} · {{ r.source_name }}（{{ r.observation_count }}条）
+              </option>
+            </select>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="!selectedEvidenceModelId || evidenceLoading"
+              @click="loadModelEvidence(false)"
+            >
+              <RefreshCw :size="13" />
+              刷新样本
+            </button>
+          </div>
         </div>
-        <div v-if="!models.length" class="panel-body">
-          <p class="muted-text">尚未添加任何模型，请在右侧表单创建，或先去机会榜加载演示数据。</p>
+
+        <div v-if="selectedEvidenceModel" class="panel-body stack-sm" style="border-bottom: 1px solid var(--border)">
+          <div class="row-wrap" style="font-size: 12.5px">
+            <span>
+              <strong>识别名称/别名：</strong>
+              {{ [selectedEvidenceModel.name, ...selectedEvidenceModel.aliases].join(' / ') }}
+            </span>
+            <span class="muted-text">｜</span>
+            <span>
+              <strong>共享搜索词（不参与归类）：</strong>
+              {{ selectedEvidenceModel.keywords.join(' / ') || '无' }}
+            </span>
+            <span v-if="selectedEvidenceRun" class="badge badge-neutral">
+              批次 #{{ selectedEvidenceRun.id }} · {{ formatUtcDisplay(selectedEvidenceRun.observed_at) }}
+            </span>
+          </div>
+          <div v-if="evidenceError" class="banner banner-danger">
+            {{ evidenceError }}
+          </div>
+        </div>
+
+        <div v-if="!selectedEvidenceModel" class="panel-body">
+          <p class="muted-text" style="margin: 0">请先创建并保存一个模型，系统将自动展示该模型在固定批次中的归类样本。</p>
+        </div>
+        <div v-else-if="evidenceLoading && !evidenceItems.length" class="panel-body">
+          <p class="muted-text" style="margin: 0">正在读取固定批次证据样本...</p>
+        </div>
+        <div v-else-if="!evidenceItems.length" class="panel-body">
+          <p class="muted-text" style="margin: 0">
+            当前选定批次下，没有商品标题命中「{{ selectedEvidenceModel.name }}」的名称或别名（仅命中搜索词的商品不会串入该模型）。
+          </p>
         </div>
         <div v-else class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
-                <th>模型与归类词</th>
-                <th>接入与草稿就绪</th>
-                <th>操作</th>
+                <th>商品 ID 与标题</th>
+                <th>卖家</th>
+                <th class="num-col">标价</th>
+                <th class="num-col">想要人数</th>
+                <th class="num-col">浏览量</th>
+                <th>来源与观察时间</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="m in models" :key="m.id">
+              <tr v-for="obs in evidenceItems" :key="obs.id">
                 <td>
-                  <div class="row-wrap">
-                    <strong>{{ m.name }}</strong>
-                    <span class="badge badge-neutral">
-                      {{ m.category === 'llm' ? '大模型' : m.category === 'video' ? '视频生成' : '其他' }}
-                    </span>
-                  </div>
-                  <div class="muted-text" style="margin-top: 4px">
-                    别名：{{ m.aliases.join(' / ') || '无' }} ｜ 词：{{ m.keywords.join(' / ') || '无' }}
-                  </div>
+                  <a :href="obs.listing_url" target="_blank" rel="noopener noreferrer" style="font-weight: 550">
+                    {{ obs.title }}
+                  </a>
+                  <div class="muted-text mono" style="margin-top: 2px">{{ obs.item_id }}</div>
                 </td>
                 <td>
-                  <div class="row-wrap">
-                    <span class="badge" :class="m.is_integrated ? 'badge-success' : 'badge-neutral'">
-                      {{ m.is_integrated ? '已接入' : '未接入' }}
-                    </span>
-                    <span
-                      v-if="m.readiness.ready"
-                      class="badge badge-success"
-                    >
-                      <CheckCircle2 :size="12" />
-                      可生成草稿
-                    </span>
-                    <span v-else class="badge badge-warning">
-                      待补 {{ m.readiness.missing_items.length }} 项
-                    </span>
-                  </div>
+                  <span v-if="obs.seller_id" class="mono">{{ obs.seller_id }}</span>
+                  <MetricValue v-else :value="null" missing-label="卖家缺失" />
                 </td>
+                <td class="num-col"><MetricValue :value="fenToYuan(obs.price_fen)" kind="price" /></td>
+                <td class="num-col"><MetricValue :value="obs.want_count" /></td>
+                <td class="num-col"><MetricValue :value="obs.view_count" /></td>
                 <td>
                   <div class="row-wrap">
-                    <button type="button" class="btn btn-sm" @click="editModel(m)">编辑</button>
-                    <button
-                      type="button"
-                      class="btn btn-danger btn-sm"
-                      aria-label="删除模型"
-                      @click="removeModel(m)"
-                    >
-                      <Trash2 :size="13" />
-                    </button>
+                    <span class="badge badge-neutral">{{ obs.source_name }}</span>
+                    <span class="mono">{{ formatUtcDisplay(obs.observed_at) }}</span>
                   </div>
                 </td>
               </tr>
             </tbody>
           </table>
+          <div v-if="evidenceNextCursor" class="panel-body" style="border-top: 1px solid var(--border)">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="evidenceLoading"
+              @click="loadModelEvidence(true)"
+            >
+              加载更多固定证据
+            </button>
+          </div>
         </div>
       </div>
-
-      <form class="panel panel-body stack-md" @submit.prevent="saveModel">
-        <div class="row-wrap" style="justify-content: space-between">
-          <h2 class="panel-title">{{ editingModelId ? '编辑模型与交付信息' : '新增监控模型' }}</h2>
-          <button v-if="editingModelId" type="button" class="btn btn-ghost btn-sm" @click="resetModelForm">
-            取消编辑
-          </button>
-        </div>
-
-        <div class="two-col">
-          <div>
-            <label class="field-label">模型名称 *</label>
-            <input v-model="modelForm.name" class="input" required placeholder="例如：Claude Code" />
-          </div>
-          <div>
-            <label class="field-label">类别</label>
-            <select v-model="modelForm.category" class="select">
-              <option value="llm">大模型</option>
-              <option value="video">视频生成</option>
-              <option value="other">其他</option>
-            </select>
-          </div>
-        </div>
-
-        <div>
-          <label class="field-label">模型别名（逗号分隔，用于同模型归类）</label>
-          <input
-            v-model="modelForm.aliasesText"
-            class="input"
-            placeholder="例如：Claude, Claude API, Anthropic Claude"
-          />
-        </div>
-
-        <div>
-          <label class="field-label">监控搜索词（逗号分隔）</label>
-          <input
-            v-model="modelForm.keywordsText"
-            class="input"
-            placeholder="例如：Claude Code, Claude中转, Claude接口"
-          />
-        </div>
-
-        <label class="check-row">
-          <input v-model="modelForm.is_integrated" type="checkbox" />
-          <span><strong>我方已接入该模型</strong>（未接入也可监控排名，但不可生成试卖草稿）</span>
-        </label>
-
-        <div class="panel-subtle panel-body stack-sm">
-          <strong style="font-size: 13px">我方已确认交付规格与合规条件（生成草稿前置要求）</strong>
-          <div>
-            <label class="field-label">支持功能</label>
-            <input
-              v-model="modelForm.supported_features"
-              class="input"
-              placeholder="支持客户端、协议或分辨率范围"
-            />
-          </div>
-          <div class="two-col">
-            <div>
-              <label class="field-label">计费单位</label>
-              <input v-model="modelForm.billing_unit" class="input" placeholder="如：按百万 Token / 按条数" />
-            </div>
-            <div>
-              <label class="field-label">售价档位</label>
-              <input v-model="modelForm.price_tiers" class="input" placeholder="如：体验 ¥9.9；主力 ¥39" />
-            </div>
-          </div>
-          <div class="two-col">
-            <div>
-              <label class="field-label">使用限制</label>
-              <input v-model="modelForm.usage_limits" class="input" placeholder="如：并发 5 QPS，禁止压测" />
-            </div>
-            <div>
-              <label class="field-label">交付方式</label>
-              <input v-model="modelForm.delivery_method" class="input" placeholder="如：10分钟内发 API Key + 教程" />
-            </div>
-          </div>
-          <div>
-            <label class="field-label">售后规则</label>
-            <input v-model="modelForm.after_sales_policy" class="input" placeholder="如：首日包调通，未用额度可按比例退" />
-          </div>
-          <label class="check-row">
-            <input v-model="modelForm.category_permission_confirmed" type="checkbox" />
-            <span>已核实闲鱼对应类目发布权限</span>
-          </label>
-          <label class="check-row">
-            <input v-model="modelForm.resale_eligibility_confirmed" type="checkbox" />
-            <span>已核实上游接口/服务转售与销售资格</span>
-          </label>
-        </div>
-
-        <div>
-          <label class="field-label">备注</label>
-          <input v-model="modelForm.notes" class="input" placeholder="运营备注" />
-        </div>
-
-        <button type="submit" class="btn btn-primary">
-          <Save :size="14" />
-          {{ editingModelId ? '保存模型修改' : '创建监控模型' }}
-        </button>
-      </form>
     </section>
 
     <!-- TAB 2: Schedule & Import -->
@@ -1144,6 +1402,10 @@ onMounted(async () => {
 .muted-text {
   font-size: 12.5px;
   color: var(--muted);
+}
+
+.row-selected td {
+  background: var(--surface-subtle);
 }
 
 @media (max-width: 1024px) {

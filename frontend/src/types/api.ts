@@ -1,4 +1,42 @@
 export type Dataset = 'market' | 'demo';
+export type ModelCategoryV1 = 'llm' | 'video_generation';
+export type IntegrationStatus = 'connected' | 'not_connected';
+
+export interface ModelV1 {
+  id: string;
+  name: string;
+  category: ModelCategoryV1 | 'other';
+  aliases: string[];
+  keywords: string[];
+  monitoring_enabled: boolean;
+  integration_status: IntegrationStatus;
+  offer_complete: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ModelCreateV1 {
+  name: string;
+  category: ModelCategoryV1;
+  aliases: string[];
+  keywords: string[];
+  monitoring_enabled: boolean;
+  integration_status: IntegrationStatus;
+}
+
+export interface ModelPatchV1 {
+  name?: string;
+  category?: ModelCategoryV1;
+  aliases?: string[];
+  keywords?: string[];
+  monitoring_enabled?: boolean;
+  integration_status?: IntegrationStatus;
+}
+
+export interface EvidencePageV1 {
+  items: ObservationV1[];
+  next_cursor: string | null;
+}
 
 export interface V1ErrorPayload {
   code: string;

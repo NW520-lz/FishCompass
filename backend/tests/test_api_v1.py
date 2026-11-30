@@ -305,6 +305,7 @@ def test_v1_evidence_uses_model_alias_and_keeps_batch_membership(client):
 
     alpha = create("Alpha")
     mini = create("Alpha Mini", aliases=["AM-2"])
+    suffix_only = create("Mini")
     data = (
         "item_id,title,listing_url\n"
         "one,Alpha 接口,https://www.goofish.com/item?id=one\n"
@@ -321,10 +322,83 @@ def test_v1_evidence_uses_model_alias_and_keeps_batch_membership(client):
     last = client.get(path, params={**params, "cursor": page["next_cursor"]}).json()
     assert [row["item_id"] for row in last["items"]] == ["four"]
     assert last["next_cursor"] is None
+    exact = client.get(path, params={**params, "limit": 2}).json()
+    assert [row["item_id"] for row in exact["items"]] == ["one", "four"]
+    assert exact["next_cursor"] is None
+
+    market_job = await_job(
+        client,
+        submit_import(
+            client, "2026-11-02T01:00:00Z", data, dataset="market",
+            covered_keywords='["推理 API"]', coverage_complete="true",
+        ),
+    )
     assert client.patch(f"/api/v1/models/{alpha}", json={"name": "Renamed"}).status_code == 200
     assert [row["item_id"] for row in client.get(path, params=params).json()["items"]] == ["one", "four"]
+    default_latest = client.get(path)
+    assert default_latest.status_code == 200, default_latest.text
+    assert [row["item_id"] for row in default_latest.json()["items"]] == ["one", "four"]
+    assert all(row["run_id"] == market_job["result"]["run_id"] for row in default_latest.json()["items"])
+
     other = client.get(f"/api/v1/opportunities/{mini}/evidence", params=params).json()["items"]
     assert [row["item_id"] for row in other] == ["two", "four"]
+    assert client.get(f"/api/v1/opportunities/{suffix_only}/evidence", params=params).json()["items"] == []
+
+
+def test_v1_model_migration_conflict_and_evidence_404s(test_settings):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(test_settings.db_path))) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE monitored_models (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                category TEXT NOT NULL DEFAULT 'llm',
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                keywords_json TEXT NOT NULL DEFAULT '[]',
+                is_integrated INTEGER NOT NULL DEFAULT 0,
+                supported_features TEXT NOT NULL DEFAULT '',
+                billing_unit TEXT NOT NULL DEFAULT '',
+                price_tiers TEXT NOT NULL DEFAULT '',
+                usage_limits TEXT NOT NULL DEFAULT '',
+                delivery_method TEXT NOT NULL DEFAULT '',
+                after_sales_policy TEXT NOT NULL DEFAULT '',
+                category_permission_confirmed INTEGER NOT NULL DEFAULT 0,
+                resale_eligibility_confirmed INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO monitored_models (name, category, aliases_json, keywords_json, is_integrated, created_at, updated_at)
+            VALUES
+                ('Legacy Connected', 'llm', '["LC"]', '["LC API"]', 1, '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00'),
+                ('Legacy Watch', 'video', '[]', '["LW"]', 0, '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00');
+            """
+        )
+        conn.commit()
+
+    with TestClient(create_app(test_settings)) as migrated_client:
+        items = migrated_client.get("/api/v1/models").json()["items"]
+        assert [(m["name"], m["integration_status"], m["monitoring_enabled"], m["category"]) for m in items] == [
+            ("Legacy Connected", "connected", False, "llm"),
+            ("Legacy Watch", "not_connected", False, "video_generation"),
+        ]
+        patch_conflict = migrated_client.patch(
+            f"/api/v1/models/{items[1]['id']}",
+            json={"aliases": ["  ｌｃ  "]},
+        )
+        assert patch_conflict.status_code == 409
+        assert patch_conflict.json()["error"]["code"] == "model_identity_conflict"
+
+        empty_evidence = migrated_client.get(f"/api/v1/opportunities/{items[0]['id']}/evidence")
+        assert empty_evidence.status_code == 200
+        assert empty_evidence.json() == {"items": [], "next_cursor": None}
+
+        assert migrated_client.get("/api/v1/opportunities/999/evidence").status_code == 404
+        assert migrated_client.get(f"/api/v1/opportunities/{items[0]['id']}/evidence?run_id=999").status_code == 404
+        assert migrated_client.get(f"/api/v1/opportunities/{items[0]['id']}/evidence?run_id=bad").status_code == 404
 
 
 def test_v1_model_directory_validates_normalized_identity_and_monitoring(client):

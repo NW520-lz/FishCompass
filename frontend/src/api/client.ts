@@ -6,11 +6,15 @@ import type {
   CollectionStatus,
   DailyMetric,
   Dataset,
+  EvidencePageV1,
   ImportResult,
   ListingComparisonRow,
   ListingDraft,
+  ModelCreateV1,
+  ModelPatchV1,
   ModelPayload,
   ModelSamplesResponse,
+  ModelV1,
   MonitoredModel,
   ObservationV1,
   OpportunityBoard,
@@ -214,6 +218,41 @@ export const api = {
     if (params.item_id) sp.set('item_id', params.item_id);
     if (params.dataset) sp.set('dataset', params.dataset);
     return requestV1(`/observations?${sp.toString()}`);
+  },
+
+  getModelsV1(): Promise<{ items: ModelV1[] }> {
+    return requestV1('/models');
+  },
+
+  createModelV1(payload: ModelCreateV1): Promise<ModelV1> {
+    return requestV1('/models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  patchModelV1(modelId: string, payload: ModelPatchV1): Promise<ModelV1> {
+    return requestV1(`/models/${encodeURIComponent(modelId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getModelEvidenceV1(
+    modelId: string,
+    params: { run_id?: string; dataset?: Dataset; limit?: number; cursor?: string } = {}
+  ): Promise<EvidencePageV1> {
+    const sp = new URLSearchParams();
+    if (params.run_id) sp.set('run_id', params.run_id);
+    if (params.dataset) sp.set('dataset', params.dataset);
+    if (params.limit !== undefined) sp.set('limit', String(params.limit));
+    if (params.cursor) sp.set('cursor', params.cursor);
+    const qs = sp.toString();
+    return requestV1(
+      `/opportunities/${encodeURIComponent(modelId)}/evidence${qs ? `?${qs}` : ''}`
+    );
   },
 
   getProducts(params: {
