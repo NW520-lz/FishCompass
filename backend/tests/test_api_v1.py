@@ -37,7 +37,7 @@ def csv_sample(wants="", repeat=False):
     return f"item_id,title,listing_url,seller_id,price_fen,want_count\n{row}{row if repeat else ''}".encode()
 
 
-def test_v1_import_history_keeps_zero_and_null(client):
+def test_v1_import_history_keeps_zero_and_null(client, test_settings):
     for day, wants in [(2, "0"), (1, "")]:
         stamp = f"2026-11-0{day}T01:00:00Z"
         content = csv_sample(wants, repeat=True)
@@ -60,6 +60,16 @@ def test_v1_import_history_keeps_zero_and_null(client):
     assert [row["observed_at"] for row in runs] == ["2026-11-02T01:00:00+00:00", "2026-11-01T01:00:00+00:00"]
     assert [row["observation_count"] for row in runs] == [1, 1]
     assert [row["status"] for row in runs] == ["partial", "partial"]
+    with get_connection(test_settings.db_path) as conn:
+        product = conn.execute(
+            "SELECT observation_count, first_observed_at, last_observed_at FROM products WHERE item_id = ?",
+            ("abc",),
+        ).fetchone()
+    assert dict(product) == {
+        "observation_count": 2,
+        "first_observed_at": "2026-11-01T01:00:00+00:00",
+        "last_observed_at": "2026-11-02T01:00:00+00:00",
+    }
 
 
 def test_v1_import_concurrent_idempotency_and_conflict(client):

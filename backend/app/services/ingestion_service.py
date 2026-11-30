@@ -234,6 +234,30 @@ def ingest_samples(
                 ),
             )
 
+            conn.execute(
+                """
+                UPDATE products
+                SET
+                    first_observed_at = COALESCE(
+                        (
+                            SELECT po.observed_at
+                            FROM product_observations po
+                            WHERE po.item_id = products.item_id AND po.is_demo = products.is_demo
+                            ORDER BY julianday(po.observed_at) ASC, po.id ASC
+                            LIMIT 1
+                        ),
+                        products.first_observed_at
+                    ),
+                    observation_count = (
+                        SELECT COUNT(*)
+                        FROM product_observations po
+                        WHERE po.item_id = products.item_id AND po.is_demo = products.is_demo
+                    )
+                WHERE item_id = ?
+                """,
+                (item.item_id,),
+            )
+
             if classify is not None:
                 members.extend(
                     (run_id, model_id, observation.lastrowid)
