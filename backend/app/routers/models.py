@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from app.schemas import ModelCreate, ModelOut, ModelReadinessOut, ModelSamplesOut, ModelUpdate
+from app.api_errors import ApiError
+from app.schemas import (
+    ModelCreate, ModelCreateV1, ModelOut, ModelOutV1, ModelPatchV1, ModelReadinessOut,
+    ModelSamplesOut, ModelUpdate,
+)
 from app.services.ingestion_service import get_latest_success_run, get_run_by_id
 from app.services.matching_service import (
     create_model,
@@ -13,11 +17,14 @@ from app.services.matching_service import (
     get_run_observations,
     list_models,
     match_observations_to_model,
+    model_out_v1,
+    model_id_number,
     update_model,
 )
 from app.services.ranking_service import extract_competitor_insights
 
 router = APIRouter(tags=["models"])
+v1_router = APIRouter(tags=["models"])
 
 
 @router.get("/api/models", response_model=list[ModelOut])
@@ -46,7 +53,10 @@ def put_model(request: Request, model_id: int, payload: ModelUpdate) -> ModelOut
 
 @router.delete("/api/models/{model_id}")
 def remove_model(request: Request, model_id: int) -> dict[str, bool]:
-    deleted = delete_model(request.app.state.settings.db_path, model_id)
+    try:
+        deleted = delete_model(request.app.state.settings.db_path, model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail="模型不存在")
     return {"deleted": True}
@@ -75,3 +85,29 @@ def get_model_samples(
     matched = match_observations_to_model(observations, model)
     insights = extract_competitor_insights(matched)
     return ModelSamplesOut(model=model, run=run, samples=matched, insights=insights)
+
+
+
+@v1_router.get("/models")
+def list_directory(request: Request) -> dict[str, list[ModelOutV1]]:
+    return {"items": [model_out_v1(model) for model in list_models(request.app.state.settings.db_path)]}
+
+
+@v1_router.post("/models", status_code=201)
+def create_directory_model(request: Request, payload: ModelCreateV1) -> ModelOutV1:
+    try:
+        return model_out_v1(create_model(request.app.state.settings.db_path, payload))
+    except ValueError as exc:
+        raise ApiError(409, "model_identity_conflict", str(exc)) from exc
+
+
+@v1_router.patch("/models/{model_id}")
+def patch_directory_model(request: Request, model_id: str, payload: ModelPatchV1) -> ModelOutV1:
+    model_number = model_id_number(model_id)
+    try:
+        model = update_model(request.app.state.settings.db_path, model_number, payload)
+    except ValueError as exc:
+        raise ApiError(409, "model_identity_conflict", str(exc)) from exc
+    if model is None:
+        raise ApiError(404, "model_not_found", "模型不存在")
+    return model_out_v1(model)

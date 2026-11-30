@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS monitored_models (
     aliases_json TEXT NOT NULL DEFAULT '[]',
     keywords_json TEXT NOT NULL DEFAULT '[]',
     is_integrated INTEGER NOT NULL DEFAULT 0,
+    monitoring_enabled INTEGER NOT NULL DEFAULT 0,
     supported_features TEXT NOT NULL DEFAULT '',
     billing_unit TEXT NOT NULL DEFAULT '',
     price_tiers TEXT NOT NULL DEFAULT '',
@@ -136,6 +137,14 @@ CREATE TABLE IF NOT EXISTS monitored_models (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS run_model_observations (
+    run_id INTEGER NOT NULL REFERENCES collection_runs(id) ON DELETE CASCADE,
+    model_id INTEGER NOT NULL REFERENCES monitored_models(id),
+    observation_id INTEGER NOT NULL REFERENCES product_observations(id) ON DELETE CASCADE,
+    PRIMARY KEY (run_id, model_id, observation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_run_model_observations_model ON run_model_observations (model_id);
 
 CREATE TABLE IF NOT EXISTS collection_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -221,6 +230,9 @@ def init_db(db_path: Path, default_ai_base_url: str = "", default_ai_key: str = 
             "covered_keywords_json": "TEXT NOT NULL DEFAULT '[]'",
             "coverage_complete": "INTEGER NOT NULL DEFAULT 0",
             "model_snapshot_json": "TEXT NOT NULL DEFAULT '[]'",
+        })
+        ensure_columns(conn, "monitored_models", {
+            "monitoring_enabled": "INTEGER NOT NULL DEFAULT 0",
         })
         ensure_columns(conn, "product_observations", {
             "price_fen": "INTEGER",

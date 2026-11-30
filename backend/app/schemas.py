@@ -108,6 +108,7 @@ class ModelBase(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     is_integrated: bool = False
+    monitoring_enabled: bool = False
     supported_features: str = ""
     billing_unit: str = ""
     price_tiers: str = ""
@@ -159,6 +160,44 @@ class ModelOut(ModelBase):
     readiness: ModelReadinessOut
     created_at: str
     updated_at: str
+
+
+class ModelCreateV1(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    category: Literal["llm", "video_generation"]
+    aliases: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    monitoring_enabled: bool = False
+    integration_status: Literal["connected", "not_connected"] = "not_connected"
+
+
+class ModelPatchV1(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    category: Literal["llm", "video_generation"] | None = None
+    aliases: list[str] | None = None
+    keywords: list[str] | None = None
+    monitoring_enabled: bool | None = None
+    integration_status: Literal["connected", "not_connected"] | None = None
+
+    @field_validator("*")
+    @classmethod
+    def reject_null(cls, value):
+        if value is None:
+            raise ValueError("字段不能为 null")
+        return value
+
+
+class ModelOutV1(ModelCreateV1):
+    id: str
+    category: Literal["llm", "video_generation", "other"]
+    offer_complete: bool
+    created_at: str
+    updated_at: str
+
+
+class EvidencePageV1(BaseModel):
+    items: list[ObservationV1]
+    next_cursor: str | None
 
 
 class CompetitorInsightsOut(BaseModel):

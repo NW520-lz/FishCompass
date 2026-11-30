@@ -282,3 +282,106 @@ def test_v1_import_supports_legacy_url_and_price_columns(client, test_settings):
         expected="failed",
     )
     assert failed_job["error"]["code"] == "invalid_import"
+
+
+def test_v1_evidence_uses_model_alias_and_keeps_batch_membership(client):
+    def create(name, **fields):
+        response = client.post("/api/v1/models", json={
+            "name": name, "category": "llm", "keywords": ["推理 API"],
+            "monitoring_enabled": True, **fields,
+        })
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    alpha = create("Alpha")
+    mini = create("Alpha Mini", aliases=["AM-2"])
+    data = (
+        "item_id,title,listing_url\n"
+        "one,Alpha 接口,https://www.goofish.com/item?id=one\n"
+        "two,Alpha Mini 接口,https://www.goofish.com/item?id=two\n"
+        "three,推理 API,https://www.goofish.com/item?id=three\n"
+        "four,ＡＬＰＨＡ接口和AM-2,https://www.goofish.com/item?id=four\n"
+        "five,Alphabet AM-20,https://www.goofish.com/item?id=five\n"
+    ).encode()
+    job = await_job(client, submit_import(client, "2026-11-01T01:00:00Z", data))
+    path = f"/api/v1/opportunities/{alpha}/evidence"
+    params = {"run_id": job["result"]["run_id"]}
+    page = client.get(path, params={**params, "limit": 1}).json()
+    assert page["items"][0]["item_id"] == "one"
+    last = client.get(path, params={**params, "cursor": page["next_cursor"]}).json()
+    assert [row["item_id"] for row in last["items"]] == ["four"]
+    assert last["next_cursor"] is None
+    assert client.patch(f"/api/v1/models/{alpha}", json={"name": "Renamed"}).status_code == 200
+    assert [row["item_id"] for row in client.get(path, params=params).json()["items"]] == ["one", "four"]
+    other = client.get(f"/api/v1/opportunities/{mini}/evidence", params=params).json()["items"]
+    assert [row["item_id"] for row in other] == ["two", "four"]
+
+
+def test_v1_model_directory_validates_normalized_identity_and_monitoring(client):
+    path = "/api/v1/models"
+    request = {"name": "  Ａlpha   Model  ", "category": "video_generation", "aliases": ["Straße"]}
+    result = client.post(path, json=request)
+    assert result.status_code == 201, result.text
+    model = result.json()
+    assert isinstance(model["id"], str)
+    assert model["name"] == "Alpha Model"
+    assert model["category"] == "video_generation"
+    assert model["monitoring_enabled"] is False
+    assert model["integration_status"] == "not_connected"
+    assert client.get(path).json()["items"] == [model]
+    conflict = client.post(path, json={"name": "STRASSE", "category": "llm"})
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "model_identity_conflict"
+
+    model_path = f"{path}/{model['id']}"
+    assert client.patch(model_path, json={"monitoring_enabled": True}).status_code == 422
+    enabled = client.patch(model_path, json={
+        "keywords": [" ＡＰＩ ", "api", "  "],
+        "monitoring_enabled": True,
+        "integration_status": "connected",
+    }).json()
+    assert enabled["keywords"] == ["API"]
+    assert enabled["integration_status"] == "connected"
+    assert client.patch(model_path, json={"keywords": []}).status_code == 422
+    assert client.patch(model_path, json={"name": None}).status_code == 422
+    assert client.get(path).json()["items"] == [enabled]
+    legacy = client.get("/api/models").json()[0]
+    assert legacy["is_integrated"] is True and legacy["category"] == "video"
+
+
+def test_v1_import_uses_enqueue_directory_and_replay_preserves_batch(test_settings):
+    from app.db import init_db
+
+    init_db(test_settings.db_path)
+    app = create_app(test_settings)
+    client = TestClient(app)
+    model = client.post("/api/v1/models", json={
+        "name": "Alpha", "category": "llm", "keywords": ["old query"], "monitoring_enabled": True,
+    }).json()
+    data = b"item_id,title,listing_url\none,Alpha,https://example.test/one\n"
+    stamp = "2026-11-01T01:00:00Z"
+    fields = {"covered_keywords": "OLD QUERY", "coverage_complete": "true"}
+    queued = submit_import(client, stamp, data, key="freeze", **fields)
+    assert client.patch(f"/api/v1/models/{model['id']}", json={
+        "name": "Beta", "keywords": ["new query"],
+    }).status_code == 200
+
+    assert app.state.jobs.process_next()
+    job = await_job(client, queued)
+    run_id = job["result"]["run_id"]
+    assert submit_import(client, stamp, data, key="freeze", **fields).json() == queued.json()
+    duplicate = submit_import(client, stamp, data, **fields)
+    assert app.state.jobs.process_next()
+    assert await_job(client, duplicate)["result"]["run_id"] == run_id
+    evidence = f"/api/v1/opportunities/{model['id']}/evidence"
+    assert [item["item_id"] for item in client.get(evidence, params={"run_id": run_id}).json()["items"]] == ["one"]
+    assert client.delete(f"/api/models/{model['id']}").status_code == 409
+    runs = client.get("/api/v1/capture-runs", params={"dataset": "demo"}).json()["items"]
+    assert [(run["id"], run["status"], run["observation_count"]) for run in runs] == [(run_id, "succeeded", 1)]
+
+    incomplete = submit_import(client, "2026-11-02T01:00:00Z", data, **fields)
+    assert app.state.jobs.process_next()
+    await_job(client, incomplete)
+    runs = client.get("/api/v1/capture-runs", params={"dataset": "demo"}).json()["items"]
+    assert [run["status"] for run in runs] == ["partial", "succeeded"]
+    client.close()

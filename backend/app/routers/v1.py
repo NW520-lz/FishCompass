@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, Header, Query, Request, UploadFile
 
 from app.api_errors import ApiError, utc_timestamp
+from app.db import get_connection
+from app.routers.models import v1_router as model_router
+from app.routers.opportunities import v1_router as evidence_router
 from app.schemas import CaptureRunV1, Dataset, ObservationV1
 from app.services.ingestion_service import BatchMetadata, list_capture_runs_v1, list_observations_v1
+from app.services.jobs_service import request_fingerprint
+from app.services.matching_service import enabled_search_terms, snapshot_model_directory
 from app.services.normalization import normalize_term
 
 router = APIRouter(prefix="/api/v1")
+router.include_router(model_router)
+router.include_router(evidence_router)
 MAX_IMPORT_BYTES = 16 * 1024 * 1024
 
 
@@ -72,10 +79,22 @@ def submit_import(
         "file_format": file_format,
         "dataset": dataset,
         "source_name": source_name,
-        "batch": asdict(batch),
+        "batch": batch.fingerprint_metadata(),
         "content": base64.b64encode(content).decode("ascii"),
     }
-    job_id = request.app.state.jobs.enqueue("import", payload, route="/api/v1/imports", key=idempotency_key)
+    fingerprint = request_fingerprint(payload) if idempotency_key is not None else None
+    with get_connection(request.app.state.settings.db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        snapshot = snapshot_model_directory(conn)
+        submitted_terms = {normalize_term(term) for term in batch.covered_keywords}
+        complete = coverage_complete and enabled_search_terms(snapshot).keys() <= submitted_terms
+        payload["batch"] = asdict(replace(
+            batch, model_snapshot=snapshot, coverage_complete=complete,
+            declared_coverage_complete=coverage_complete,
+        ))
+        job_id = request.app.state.jobs.enqueue_in_transaction(
+            conn, "import", payload, route="/api/v1/imports", key=idempotency_key, fingerprint=fingerprint,
+        )
     return {"job_id": job_id}
 
 

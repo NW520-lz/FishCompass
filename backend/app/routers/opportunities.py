@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Query, Request
 
-from app.schemas import OpportunityBoardOut
+from app.api_errors import ApiError
+from app.db import get_connection
+from app.schemas import EvidencePageV1, OpportunityBoardOut
+from app.services.ingestion_service import model_evidence_rows, observation_v1
+from app.services.matching_service import model_id_number
 from app.services.ranking_service import compute_opportunity_board
 from app.services.scheduler_service import get_collection_settings
 
 router = APIRouter(tags=["opportunities"])
+v1_router = APIRouter(tags=["opportunities"])
 
 
 @router.get("/api/opportunities", response_model=OpportunityBoardOut)
@@ -30,3 +37,27 @@ def get_opportunities(
         stale_hours=settings.stale_hours,
         next_scheduled_at=settings.next_scheduled_at,
     )
+
+
+
+@v1_router.get("/opportunities/{model_id}/evidence")
+def get_model_evidence(
+    request: Request,
+    model_id: str,
+    run_id: Annotated[str, Query(min_length=1, max_length=64)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: Annotated[int, Query(ge=1, lt=2**63)] | None = None,
+) -> EvidencePageV1:
+    model_number = model_id_number(model_id)
+    if not run_id.isascii() or not run_id.isdecimal() or not 0 < int(run_id) < 2**63:
+        raise ApiError(404, "capture_run_not_found", "批次不存在")
+    run_number = int(run_id)
+    with get_connection(request.app.state.settings.db_path) as conn:
+        conn.execute("BEGIN")
+        if conn.execute("SELECT 1 FROM monitored_models WHERE id = ?", (model_number,)).fetchone() is None:
+            raise ApiError(404, "model_not_found", "模型不存在")
+        if conn.execute("SELECT 1 FROM collection_runs WHERE id = ?", (run_number,)).fetchone() is None:
+            raise ApiError(404, "capture_run_not_found", "批次不存在")
+        rows = model_evidence_rows(conn, run_id=run_number, model_id=model_number, after_id=cursor or 0, limit=limit + 1)
+    items = [observation_v1(row) for row in rows[:limit]]
+    return EvidencePageV1(items=items, next_cursor=items[-1].id if len(rows) > limit else None)

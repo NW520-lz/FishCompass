@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.adapters.collector_base import NormalizedSample
@@ -20,6 +20,7 @@ from app.schemas import (
     ProductObservationOut,
     ProductSummaryOut,
 )
+from app.services.matching_service import compile_title_classifier
 from app.services.normalization import compute_batch_fingerprint, deduplicate_samples, legacy_price_to_fen
 
 
@@ -29,6 +30,19 @@ class BatchMetadata:
     covered_keywords: list[str] = field(default_factory=list)
     coverage_complete: bool = False
     model_snapshot: list[dict] = field(default_factory=list)
+    declared_coverage_complete: bool | None = None
+
+    def fingerprint_metadata(self) -> dict:
+        # Preserve the original import fingerprint shape. A directory edit is
+        # independent of whether the user has already submitted the same batch.
+        return {
+            "observed_at": self.observed_at,
+            "covered_keywords": self.covered_keywords,
+            "coverage_complete": (
+                self.coverage_complete if self.declared_coverage_complete is None else self.declared_coverage_complete
+            ),
+            "model_snapshot": [],
+        }
 
 
 def _row_to_run(row) -> CollectionRunOut:
@@ -86,7 +100,7 @@ def ingest_samples(
         source=source,
         is_demo=is_demo,
         deduped_samples=deduped,
-        metadata=asdict(batch) if batch is not None else None,
+        metadata=batch.fingerprint_metadata() if batch is not None else None,
     )
     now = run_at or utc_now_iso()
 
@@ -138,6 +152,14 @@ def ingest_samples(
         )
         run_id = int(cursor.lastrowid)
 
+        members = []
+        if batch is not None and batch.model_snapshot:
+            model_ids = {row["id"] for row in conn.execute("SELECT id FROM monitored_models")}
+            classify = compile_title_classifier(batch.model_snapshot)
+        else:
+            model_ids = set()
+            classify = None
+
         for item in deduped:
             obs_time = item.observed_at or now
             kw_json = json.dumps(item.matched_keywords, ensure_ascii=False)
@@ -183,7 +205,7 @@ def ingest_samples(
                 ),
             )
 
-            conn.execute(
+            observation = conn.execute(
                 """
                 INSERT INTO product_observations (
                     run_id, item_id, title, url, seller_id, seller_name,
@@ -211,6 +233,14 @@ def ingest_samples(
                 ),
             )
 
+            if classify is not None:
+                members.extend(
+                    (run_id, model_id, observation.lastrowid)
+                    for model_id in classify(item.title) & model_ids
+                )
+        conn.executemany(
+            "INSERT INTO run_model_observations (run_id, model_id, observation_id) VALUES (?, ?, ?)", members,
+        )
         run_row = conn.execute("SELECT * FROM collection_runs WHERE id = ?", (run_id,)).fetchone()
 
     return ImportResultOut(
@@ -466,3 +496,23 @@ def list_observations_v1(
     # Timestamps are normalized to UTC before sorting so offsets and microseconds
     # are handled consistently for both legacy and v1 observations.
     return sorted(observations, key=lambda row: (row.observed_at, int(row.id)), reverse=True)
+
+
+
+def model_evidence_rows(
+    conn: sqlite3.Connection, *, run_id: int, model_id: int, after_id: int = 0, limit: int = -1,
+) -> list[sqlite3.Row]:
+    """Read frozen observations for a model in a single batch and dataset."""
+    return conn.execute(
+        """
+        SELECT po.*, cr.source AS run_source, cr.is_demo AS run_is_demo,
+            COALESCE(cr.observed_at, cr.started_at) AS batch_observed_at
+        FROM run_model_observations rmo
+        JOIN collection_runs cr ON cr.id = rmo.run_id
+        JOIN product_observations po ON po.id = rmo.observation_id AND po.run_id = cr.id
+        WHERE rmo.run_id = ? AND rmo.model_id = ? AND po.is_demo = cr.is_demo AND po.id > ?
+        ORDER BY po.id ASC
+        LIMIT ?
+        """,
+        (run_id, model_id, after_id, limit),
+    ).fetchall()
