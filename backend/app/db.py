@@ -246,6 +246,7 @@ def init_db(db_path: Path, default_ai_base_url: str = "", default_ai_key: str = 
             "coverage_complete": "INTEGER NOT NULL DEFAULT 0",
             "model_snapshot_json": "TEXT NOT NULL DEFAULT '[]'",
             "failed_keywords_json": "TEXT NOT NULL DEFAULT '[]'",
+            "replayed_run_id": "INTEGER REFERENCES collection_runs(id)",
         })
         ensure_columns(conn, "monitored_models", {
             "monitoring_enabled": "INTEGER NOT NULL DEFAULT 0",

@@ -136,6 +136,7 @@ def normalize_raw_record(
     default_source: str,
     default_is_demo: bool,
     fallback_observed_at: str | None = None,
+    require_observed_at: bool = False,
 ) -> NormalizedSample:
     """Convert one raw CSV/JSON object into a NormalizedSample."""
     item_id = parse_optional_str(_pick_raw(raw, "item_id"))
@@ -145,7 +146,9 @@ def normalize_raw_record(
         raise ValueError("每条样本必须包含 item_id（商品ID）、title（标题）和 url（链接）")
 
     observed_at = parse_optional_str(_pick_raw(raw, "observed_at"))
-    if not observed_at:
+    if require_observed_at:
+        observed_at = utc_timestamp(observed_at or "")
+    elif not observed_at:
         observed_at = fallback_observed_at or datetime.now(UTC).isoformat()
 
     source = parse_optional_str(_pick_raw(raw, "source")) or default_source
@@ -202,6 +205,7 @@ def parse_json_records(
     *,
     default_source: str = "json_import",
     default_is_demo: bool = False,
+    require_observed_at: bool = False,
 ) -> list[NormalizedSample]:
     """Normalize a list of JSON record dicts into NormalizedSample items."""
     if not records:
@@ -213,6 +217,7 @@ def parse_json_records(
             default_source=default_source,
             default_is_demo=default_is_demo,
             fallback_observed_at=fallback_ts,
+            require_observed_at=require_observed_at,
         )
         for rec in records
     ]
@@ -223,6 +228,7 @@ def parse_json_bytes(
     *,
     default_source: str = "json_import",
     default_is_demo: bool = False,
+    require_observed_at: bool = False,
 ) -> list[NormalizedSample]:
     """Parse UTF-8 JSON bytes (array or {items: [...]}) into NormalizedSample items."""
     payload = json.loads(content.decode("utf-8-sig"))
@@ -238,6 +244,7 @@ def parse_json_bytes(
         records,
         default_source=default_source,
         default_is_demo=default_is_demo,
+        require_observed_at=require_observed_at,
     )
 
 

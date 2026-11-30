@@ -699,3 +699,51 @@ def test_v1_capture_scheduler_reuses_active_job_and_keeps_last_complete(test_set
         summary = restarted.get("/api/v1/capture-schedule").json()
         assert summary["latest_success_at"]
         assert summary["latest_failure_at"]
+
+def test_v1_offline_capture_replay_keeps_observation_time(client, test_settings, monkeypatch):
+    from datetime import datetime
+
+    from app.adapters.offline_adapter import OfflineCollectorError, OfflineFixtureCollectorAdapter
+    from app.services.ranking_service import compute_opportunity_board_v1
+    from app.services.scheduler_service import get_capture_schedule
+
+    assert client.post("/api/v1/models", json={
+        "name": "No matching fixture items", "category": "llm",
+        "monitoring_enabled": True, "keywords": ["no match"],
+    }).status_code == 201
+    payload = {"source_id": "offline-day1"}
+    first = await_job(client, client.post("/api/v1/capture-runs", json=payload))
+
+    def fail(*args, **kwargs):
+        raise OfflineCollectorError("fixture temporarily unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OfflineFixtureCollectorAdapter, "capture", fail)
+        await_job(client, client.post("/api/v1/capture-runs", json=payload), expected="failed")
+    assert client.get("/api/v1/opportunities?dataset=demo").json()["latest_attempt"]["status"] == "failed"
+
+    second = await_job(client, client.post("/api/v1/capture-runs", json=payload))
+    assert first["id"] != second["id"]
+    assert first["result"] == second["result"]
+    runs = client.get("/api/v1/capture-runs", params={"dataset": "demo"}).json()["items"]
+    complete_runs = [run for run in runs if run["status"] == "succeeded"]
+    assert len(complete_runs) == 1
+    assert complete_runs[0]["observation_count"] == 0
+    assert complete_runs[0]["observed_at"] == "2026-11-29T01:00:00+00:00"
+
+    assert client.put("/api/v1/capture-schedule", json={
+        **payload, "enabled": True, "timezone": "Asia/Shanghai", "local_time": "09:00",
+    }).status_code == 200
+    now = datetime.fromisoformat("2026-11-30T01:10:00+00:00")
+    board = compute_opportunity_board_v1(test_settings.db_path, "demo", now_utc=now)
+    assert get_capture_schedule(test_settings.db_path, now_utc=now)["next_run_at"] == "2026-11-30T01:00:00+00:00"
+    assert board.run.id == complete_runs[0]["id"]
+    assert board.latest_attempt.status == "succeeded"
+    assert board.latest_attempt.finished_at > board.run.finished_at
+    assert board.data_status == "stale"
+
+    day_two = await_job(client, client.post("/api/v1/capture-runs", json={"source_id": "offline-day2"}))
+    board = compute_opportunity_board_v1(test_settings.db_path, "demo", now_utc=now)
+    assert board.run.id == day_two["result"]["run_id"]
+    assert board.run.observed_at == "2026-11-30T01:00:00+00:00"
+    assert board.data_status == "current"

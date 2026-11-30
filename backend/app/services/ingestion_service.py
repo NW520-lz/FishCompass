@@ -324,7 +324,7 @@ def get_run_by_id(db_path: Path, run_id: int) -> CollectionRunOut | None:
 def get_latest_success_run(db_path: Path) -> CollectionRunOut | None:
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM collection_runs WHERE status = 'success' ORDER BY id DESC LIMIT 1"
+            "SELECT * FROM collection_runs WHERE status = 'success' AND replayed_run_id IS NULL ORDER BY id DESC LIMIT 1"
         ).fetchone()
     return _row_to_run(row) if row is not None else None
 
@@ -440,6 +440,23 @@ def get_product_history(
     return [_row_to_observation(row) for row in rows]
 
 
+def record_capture_replay(conn: sqlite3.Connection, *, run_id: int, trigger_type: str) -> None:
+    """Record a fresh execution without writing a second copy of the sampled evidence."""
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO collection_runs (
+            trigger_type, source, is_demo, status, observed_at, started_at, finished_at,
+            covered_keywords_json, coverage_complete, model_snapshot_json, failed_keywords_json, replayed_run_id
+        )
+        SELECT ?, source, is_demo, status, observed_at, ?, ?,
+            covered_keywords_json, coverage_complete, model_snapshot_json, failed_keywords_json, id
+        FROM collection_runs WHERE id = ?
+        """,
+        (trigger_type, now, now, run_id),
+    )
+
+
 def record_batch_failure(
     conn: sqlite3.Connection, *, batch: BatchMetadata, trigger_type: str,
     source: str, is_demo: bool, error: ApiError,
@@ -468,7 +485,7 @@ def capture_run_v1(row: sqlite3.Row) -> CaptureRunV1:
     if status == "success":
         status = "succeeded" if complete else "partial"
     return CaptureRunV1(
-        id=str(row["id"]),
+        id=str(row["replayed_run_id"] or row["id"]),
         dataset="demo" if row["is_demo"] else "market",
         source_name=row["source"],
         observed_at=response_timestamp(row["observed_at"] or row["started_at"]),
@@ -501,25 +518,23 @@ def _capture_run_rows(conn: sqlite3.Connection, dataset: Dataset) -> list[sqlite
 
 def list_capture_runs_v1(db_path: Path, dataset: Dataset) -> list[CaptureRunV1]:
     with get_connection(db_path) as conn:
-        runs = [capture_run_v1(row) for row in _capture_run_rows(conn, dataset)]
+        runs = [
+            capture_run_v1(row) for row in _capture_run_rows(conn, dataset) if row["replayed_run_id"] is None
+        ]
     return sorted(runs, key=lambda run: (datetime.fromisoformat(run.observed_at), int(run.id)), reverse=True)
 
 
 def select_board_runs(
     conn: sqlite3.Connection, dataset: Dataset,
 ) -> tuple[CaptureRunV1 | None, CaptureRunV1 | None]:
-    runs = [capture_run_v1(row) for row in _capture_run_rows(conn, dataset)]
+    rows = _capture_run_rows(conn, dataset)
     complete = max(
-        (run for run in runs if run.status == "succeeded"),
-        key=lambda run: (datetime.fromisoformat(run.observed_at), int(run.id)),
+        (row for row in rows if row["status"] == "success" and row["coverage_complete"] and row["replayed_run_id"] is None),
+        key=lambda row: (datetime.fromisoformat(row["observed_at"]), row["id"]),
         default=None,
     )
-    latest = max(
-        runs,
-        key=lambda run: (datetime.fromisoformat(run.started_at), int(run.id)),
-        default=None,
-    )
-    return complete, latest
+    latest = max(rows, key=lambda row: (datetime.fromisoformat(response_timestamp(row["started_at"])), row["id"]), default=None)
+    return capture_run_v1(complete) if complete else None, capture_run_v1(latest) if latest else None
 
 
 def observation_v1(row: sqlite3.Row) -> ObservationV1:

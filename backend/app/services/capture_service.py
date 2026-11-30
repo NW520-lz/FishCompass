@@ -10,7 +10,7 @@ from app.adapters.offline_adapter import OfflineCollectorError, OfflineFixtureCo
 from app.api_errors import ApiError, utc_timestamp
 from app.db import get_connection, utc_now_iso
 from app.schemas import Dataset
-from app.services.ingestion_service import BatchMetadata, ingest_samples, record_batch_failure
+from app.services.ingestion_service import BatchMetadata, ingest_samples, record_batch_failure, record_capture_replay
 from app.services.jobs_service import Finalize, Job, JobQueue, request_fingerprint
 from app.services.matching_service import enabled_search_terms, snapshot_model_directory
 from app.services.normalization import normalize_term
@@ -25,7 +25,10 @@ class CaptureSource:
     fixture: str
 
 
-SOURCES = {"offline-day1": CaptureSource("首日离线演示", "demo", "offline_day1.json")}
+SOURCES = {
+    "offline-day1": CaptureSource("首日离线演示", "demo", "offline_day1.json"),
+    "offline-day2": CaptureSource("次日离线演示", "demo", "offline_day2.json"),
+}
 
 
 def get_capture_source(source_id: str) -> CaptureSource:
@@ -120,6 +123,8 @@ def prepare_capture(db_path: Path, fixtures_dir: Path, job: Job) -> Finalize:
             batch=batch, connection=conn,
         )
         assert stored.run is not None
+        if stored.duplicate_skipped:
+            record_capture_replay(conn, run_id=stored.run.id, trigger_type=payload["trigger"])
         return {"run_id": str(stored.run.id)}
 
     return finalize

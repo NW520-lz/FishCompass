@@ -307,7 +307,7 @@ def get_capture_schedule(db_path: Path, *, now_utc: datetime | None = None) -> d
             scheduled = conn.execute(
                 "SELECT 1 FROM scheduled_capture_days WHERE local_day = ?", (day,),
             ).fetchone()
-            if scheduled is not None or target.astimezone(timezone.utc) <= now:
+            if scheduled is not None:
                 target += timedelta(days=1)
             next_run_at = target.astimezone(timezone.utc).isoformat()
         results = conn.execute(
