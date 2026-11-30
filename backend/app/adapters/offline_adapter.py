@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
-from app.adapters.collector_base import NormalizedSample
+from app.adapters.collector_base import CaptureResult, NormalizedSample
 from app.adapters.file_import_adapter import parse_json_bytes
 
 
@@ -25,6 +26,10 @@ class OfflineFixtureCollectorAdapter:
         self.fixtures_dir = fixtures_dir
         self.fixture_name = fixture_name
         self.simulate_failure = simulate_failure
+
+    def capture(self, *, keywords: list[str]) -> CaptureResult:
+        samples = self.collect(keywords=keywords)
+        return CaptureResult(samples, keywords, [], datetime.now(timezone.utc).isoformat())
 
     def collect(self, *, keywords: list[str] | None = None) -> list[NormalizedSample]:
         if self.simulate_failure:

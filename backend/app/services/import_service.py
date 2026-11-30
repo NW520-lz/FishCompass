@@ -9,9 +9,8 @@ from pathlib import Path
 
 from app.adapters.file_import_adapter import parse_v1_import
 from app.api_errors import ApiError
-from app.db import utc_now_iso
-from app.services.ingestion_service import BatchMetadata, ingest_samples
-from app.services.jobs_service import Finalize, Job, json_payload
+from app.services.ingestion_service import BatchMetadata, ingest_samples, record_batch_failure
+from app.services.jobs_service import Finalize, Job
 
 
 def prepare_import(db_path: Path, job: Job) -> Finalize:
@@ -46,25 +45,7 @@ def prepare_import(db_path: Path, job: Job) -> Finalize:
 
 def record_import_failure(conn: sqlite3.Connection, job: Job, error: ApiError) -> None:
     payload = job.payload
-    batch = BatchMetadata(**payload["batch"])
-    now = utc_now_iso()
-    conn.execute(
-        """
-        INSERT INTO collection_runs (
-            trigger_type, source, is_demo, status, observed_at, started_at, finished_at,
-            covered_keywords_json, model_snapshot_json, error_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            f"{payload['file_format']}_import",
-            payload["source_name"],
-            int(payload["dataset"] == "demo"),
-            "interrupted" if error.error["code"] == "interrupted" else "failed",
-            batch.observed_at,
-            now,
-            now,
-            json_payload(batch.covered_keywords),
-            json_payload(batch.model_snapshot),
-            error.error["message"],
-        ),
+    record_batch_failure(
+        conn, batch=BatchMetadata(**payload["batch"]), trigger_type=f"{payload['file_format']}_import",
+        source=payload["source_name"], is_demo=payload["dataset"] == "demo", error=error,
     )

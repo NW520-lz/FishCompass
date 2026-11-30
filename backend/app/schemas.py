@@ -79,6 +79,7 @@ class CaptureRunV1(BaseModel):
     observed_at: str
     covered_keywords: list[str]
     coverage_complete: bool
+    failed_keywords: list[str] = Field(default_factory=list)
     status: Literal["running", "succeeded", "partial", "failed", "interrupted"]
     observation_count: int
     started_at: str

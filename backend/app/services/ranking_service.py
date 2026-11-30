@@ -23,6 +23,7 @@ from app.schemas import (
     OpportunityEntryV1,
     ProductObservationOut,
 )
+from app.services.scheduler_service import latest_capture_due_at
 from app.services.ingestion_service import (
     get_latest_run,
     get_latest_success_run,
@@ -355,10 +356,13 @@ def _evaluate_entry_v1(
     )
 
 
-def compute_opportunity_board_v1(db_path: Path, dataset: Dataset) -> OpportunityBoardV1:
+def compute_opportunity_board_v1(
+    db_path: Path, dataset: Dataset, *, now_utc: datetime | None = None,
+) -> OpportunityBoardV1:
     with get_connection(db_path) as conn:
         conn.execute("BEGIN")
         run, latest_attempt = select_board_runs(conn, dataset)
+        due_at = latest_capture_due_at(conn, dataset, now_utc=now_utc)
         ranked: list[OpportunityEntryV1] = []
         watching: list[OpportunityEntryV1] = []
         models = conn.execute("SELECT * FROM monitored_models ORDER BY id").fetchall()
@@ -384,6 +388,8 @@ def compute_opportunity_board_v1(db_path: Path, dataset: Dataset) -> Opportunity
     if run is None:
         data_status = "empty"
     elif latest_attempt is not None and latest_attempt.status in {"failed", "partial", "interrupted"}:
+        data_status = "stale"
+    elif due_at is not None and datetime.fromisoformat(run.observed_at) < due_at:
         data_status = "stale"
     return OpportunityBoardV1(
         run=run, latest_attempt=latest_attempt, data_status=data_status, ranked=ranked, watching=watching,

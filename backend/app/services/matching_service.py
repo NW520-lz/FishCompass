@@ -261,7 +261,7 @@ def delete_model(db_path: Path, model_id: int) -> bool:
             UNION ALL
             SELECT 1 FROM jobs
             JOIN json_each(jobs.payload_json, '$.batch.model_snapshot') AS snapshot
-            WHERE jobs.kind = 'import' AND jobs.status IN ('queued', 'running')
+            WHERE jobs.kind IN ('import', 'capture') AND jobs.status IN ('queued', 'running')
                 AND json_extract(snapshot.value, '$.model_id') = ?
             LIMIT 1
             """,

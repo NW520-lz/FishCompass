@@ -3,9 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
 
+import pytest
+from fastapi.testclient import TestClient
+
 from app.db import get_connection
 from app.main import create_app
-from fastapi.testclient import TestClient
 
 
 def await_job(client, response, expected="succeeded"):
@@ -576,3 +578,124 @@ def test_v1_ranking_retains_newest_complete_evidence_after_backfills_and_failed_
         f"/api/v1/opportunities/{alpha['id']}/evidence", params={"run_id": current},
     ).json()
     assert [item["want_count"] for item in evidence["items"]] == [3, 3, 3]
+
+
+def test_v1_manual_capture_and_schedule_share_source(client, monkeypatch):
+    def reject_network(*args, **kwargs):
+        pytest.fail("offline capture opened a network connection")
+
+    monkeypatch.setattr("socket.socket.connect", reject_network)
+    source = "offline-day1"
+    model = client.post("/api/v1/models", json={
+        "name": "Seedance", "category": "video_generation",
+        "monitoring_enabled": True, "keywords": ["Seedance"],
+    })
+    assert model.status_code == 201
+    response = client.put("/api/v1/capture-schedule", json={
+        "enabled": True, "source_id": source, "timezone": "Asia/Shanghai", "local_time": "09:00",
+    })
+    assert response.status_code == 200
+    assert response.json()["next_run_at"] is not None
+    job = await_job(client, client.post("/api/v1/capture-runs", json={"source_id": source}))
+    response = client.get("/api/v1/capture-runs", params={"dataset": "demo"})
+    assert response.json()["items"][0]["id"] == job["result"]["run_id"]
+    assert response.json()["items"][0]["status"] == "succeeded"
+
+
+def test_v1_capture_scheduler_reuses_active_job_and_keeps_last_complete(test_settings, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from functools import partial
+
+    from app.adapters.collector_base import CaptureResult
+    from app.adapters.offline_adapter import OfflineCollectorError, OfflineFixtureCollectorAdapter
+    from app.services.capture_service import enqueue_capture, prepare_capture, record_capture_failure
+    from app.services.jobs_service import JobQueue
+    from app.services.matching_service import delete_model
+    from app.services.ranking_service import compute_opportunity_board_v1
+    from app.services.scheduler_service import run_capture_scheduler_tick
+
+    source = "offline-day1"
+    day_one = datetime(2026, 11, 3, 1, tzinfo=timezone.utc)
+    scheduled = {
+        "enabled": True, "source_id": source, "timezone": "Asia/Shanghai", "local_time": "09:00",
+    }
+    with TestClient(create_app(test_settings)) as client:
+        assert client.get("/api/v1/capture-sources").json()["items"][0]["dataset"] == "demo"
+        assert client.put("/api/v1/capture-schedule", json={**scheduled, "local_time": "29:00"}).status_code == 422
+        assert client.put("/api/v1/capture-schedule", json={**scheduled, "timezone": "Mars/Olympus"}).status_code == 422
+        assert client.put("/api/v1/capture-schedule", json=scheduled).status_code == 200
+        model = client.post("/api/v1/models", json={
+            "name": "Seedance", "category": "video_generation",
+            "monitoring_enabled": True, "keywords": ["Seedance"],
+        }).json()
+        market_job = await_job(client, submit_import(
+            client, "2026-11-02T01:00:00Z", csv_sample(), dataset="market",
+            coverage_complete="true", covered_keywords='["Seedance"]',
+        ))
+
+    db = test_settings.db_path
+    queue = JobQueue(db)
+    queue.register("capture", partial(prepare_capture, db, test_settings.fixtures_dir), on_failure=record_capture_failure)
+    assert run_capture_scheduler_tick(db, now_utc=day_one - timedelta(minutes=1)) is None
+    manual = enqueue_capture(db, source_id=source, trigger="capture_manual", idempotency_key="same")
+    assert run_capture_scheduler_tick(db, now_utc=day_one) == manual
+    assert enqueue_capture(db, source_id=source, trigger="capture_manual", idempotency_key="reused") == manual
+    assert run_capture_scheduler_tick(db, now_utc=day_one + timedelta(hours=1)) == manual
+    with get_connection(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE kind = 'capture'").fetchone()[0] == 1
+    with pytest.raises(ValueError, match="快照"):
+        delete_model(db, int(model["id"]))
+
+    def complete(adapter, *, keywords):
+        return CaptureResult(adapter.collect(keywords=keywords), keywords, [], day_one.isoformat())
+
+    monkeypatch.setattr(OfflineFixtureCollectorAdapter, "capture", complete)
+    assert queue.process_next()
+    assert enqueue_capture(db, source_id=source, trigger="capture_manual", idempotency_key="reused") == manual
+    good = queue.get(manual)["result"]["run_id"]
+    assert compute_opportunity_board_v1(db, "demo", now_utc=day_one).data_status == "current"
+
+    day_two = day_one + timedelta(days=1)
+    demo = compute_opportunity_board_v1(db, "demo", now_utc=day_two)
+    assert demo.run.id == good
+    assert demo.data_status == "stale"
+    market = compute_opportunity_board_v1(db, "market", now_utc=day_two)
+    assert market.run.id == market_job["result"]["run_id"]
+    assert market.data_status == "current"
+
+    def partial_capture(adapter, *, keywords):
+        return CaptureResult([], [], keywords, day_two.isoformat())
+
+    monkeypatch.setattr(OfflineFixtureCollectorAdapter, "capture", partial_capture)
+    partial_job = run_capture_scheduler_tick(db, now_utc=day_two)
+    assert partial_job != manual
+    assert queue.process_next()
+    demo = compute_opportunity_board_v1(db, "demo", now_utc=day_two)
+    assert demo.run.id == good
+    assert demo.latest_attempt.status == "partial"
+    assert demo.latest_attempt.failed_keywords == ["Seedance"]
+
+    def fail(adapter, *, keywords):
+        raise OfflineCollectorError("private adapter detail")
+
+    monkeypatch.setattr(OfflineFixtureCollectorAdapter, "capture", fail)
+    day_three = day_two + timedelta(days=1)
+    failed = run_capture_scheduler_tick(db, now_utc=day_three)
+    assert failed not in {manual, partial_job}
+    assert queue.process_next()
+    assert queue.get(failed)["error"]["code"] == "capture_source_unavailable"
+    demo = compute_opportunity_board_v1(db, "demo", now_utc=day_three)
+    assert demo.run.id == good
+    assert demo.latest_attempt.status == "failed"
+    assert demo.latest_attempt.failed_keywords == ["Seedance"]
+
+    interrupted = enqueue_capture(db, source_id=source, trigger="capture_manual")
+    assert queue._claim().id == interrupted
+    with TestClient(create_app(test_settings)) as restarted:
+        assert restarted.get(f"/api/v1/jobs/{interrupted}").json()["error"]["code"] == "interrupted"
+        response = restarted.get("/api/v1/opportunities", params={"dataset": "demo"}).json()
+        assert response["run"]["id"] == good
+        assert response["latest_attempt"]["status"] == "interrupted"
+        summary = restarted.get("/api/v1/capture-schedule").json()
+        assert summary["latest_success_at"]
+        assert summary["latest_failure_at"]

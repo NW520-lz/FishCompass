@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.adapters.offline_adapter import OfflineCollectorError, OfflineFixtureCollectorAdapter
+from app.api_errors import ApiError
 from app.db import get_connection, utc_now_iso
 from app.schemas import (
     CollectionRunOut,
     CollectionSettingsOut,
     CollectionSettingsUpdate,
+    Dataset,
     ImportResultOut,
     ModelCreate,
 )
+from app.services.capture_service import enqueue_capture, get_capture_source
 from app.services.ingestion_service import ingest_samples, record_failed_run
 from app.services.matching_service import create_model, list_models
 
@@ -284,3 +288,85 @@ def load_demo_workspace(db_path: Path, fixtures_dir: Path) -> dict:
         "import_result": result,
         "failed_run": failed,
     }
+
+def _capture_target(schedule: sqlite3.Row, now: datetime) -> tuple[datetime, str]:
+    local_now = now.astimezone(_safe_zone(schedule["timezone"]))
+    hour, minute = (int(part) for part in schedule["local_time"].split(":"))
+    target = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+    return target, local_now.date().isoformat()
+
+
+def get_capture_schedule(db_path: Path, *, now_utc: datetime | None = None) -> dict:
+    now = now_utc or datetime.now(timezone.utc)
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT * FROM capture_schedule WHERE id = 1").fetchone()
+        next_run_at = None
+        if row["enabled"]:
+            target, day = _capture_target(row, now)
+            scheduled = conn.execute(
+                "SELECT 1 FROM scheduled_capture_days WHERE local_day = ?", (day,),
+            ).fetchone()
+            if scheduled is not None or target.astimezone(timezone.utc) <= now:
+                target += timedelta(days=1)
+            next_run_at = target.astimezone(timezone.utc).isoformat()
+        results = conn.execute(
+            """
+            SELECT
+                MAX(CASE WHEN status = 'success' AND coverage_complete = 1 THEN finished_at END) AS latest_success_at,
+                MAX(CASE WHEN status IN ('failed', 'interrupted') OR
+                    (status = 'success' AND coverage_complete = 0) THEN finished_at END) AS latest_failure_at
+            FROM collection_runs
+            WHERE source = ? AND is_demo = ? AND trigger_type IN ('capture_manual', 'capture_scheduled')
+            """,
+            (row["source_id"], int(get_capture_source(row["source_id"]).dataset == "demo")),
+        ).fetchone()
+    return {
+        "enabled": bool(row["enabled"]), "source_id": row["source_id"],
+        "timezone": row["timezone"], "local_time": row["local_time"], "next_run_at": next_run_at,
+        "latest_success_at": results["latest_success_at"], "latest_failure_at": results["latest_failure_at"],
+    }
+
+
+def update_capture_schedule(
+    db_path: Path, *, enabled: bool, source_id: str, timezone_name: str, local_time: str,
+) -> dict:
+    get_capture_source(source_id)
+    try:
+        _safe_zone(timezone_name)
+    except ValueError as exc:
+        raise ApiError(422, "validation_error", "请检查请求字段", {"timezone": "请填写有效的 IANA 时区"}) from exc
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE capture_schedule SET enabled = ?, source_id = ?, timezone = ?, local_time = ? WHERE id = 1",
+            (int(enabled), source_id, timezone_name, local_time),
+        )
+    return get_capture_schedule(db_path)
+
+
+def run_capture_scheduler_tick(db_path: Path, *, now_utc: datetime | None = None) -> str | None:
+    now = now_utc or datetime.now(timezone.utc)
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM capture_schedule WHERE id = 1").fetchone()
+        if not row["enabled"]:
+            return None
+        target, day = _capture_target(row, now)
+        if now < target.astimezone(timezone.utc):
+            return None
+        return enqueue_capture(
+            db_path, source_id=row["source_id"], trigger="capture_scheduled", scheduled_day=day, connection=conn,
+        )
+
+
+def latest_capture_due_at(
+    conn: sqlite3.Connection, dataset: Dataset, *, now_utc: datetime | None = None,
+) -> datetime | None:
+    row = conn.execute("SELECT * FROM capture_schedule WHERE id = 1").fetchone()
+    if not row["enabled"] or get_capture_source(row["source_id"]).dataset != dataset:
+        return None
+    now = now_utc or datetime.now(timezone.utc)
+    target, _ = _capture_target(row, now)
+    if now < target.astimezone(timezone.utc):
+        target -= timedelta(days=1)
+    return target.astimezone(timezone.utc)

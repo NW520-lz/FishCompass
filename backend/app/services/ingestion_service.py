@@ -32,11 +32,13 @@ class BatchMetadata:
     coverage_complete: bool = False
     model_snapshot: list[dict] = field(default_factory=list)
     declared_coverage_complete: bool | None = None
+    failed_keywords: list[str] = field(default_factory=list)
 
     def fingerprint_metadata(self) -> dict:
         # Preserve the original import fingerprint shape. A directory edit is
         # independent of whether the user has already submitted the same batch.
         return {
+            **({"failed_keywords": self.failed_keywords} if self.failed_keywords else {}),
             "observed_at": self.observed_at,
             "covered_keywords": self.covered_keywords,
             "coverage_complete": (
@@ -93,7 +95,7 @@ def ingest_samples(
     connection: sqlite3.Connection | None = None,
 ) -> ImportResultOut:
     """Ingest a batch of samples idempotently and update product snapshots."""
-    if not samples:
+    if not samples and batch is None:
         raise ValueError("样本列表为空，无法入库")
 
     deduped = deduplicate_samples(samples, prefer_details=batch is not None)
@@ -132,8 +134,8 @@ def ingest_samples(
             INSERT INTO collection_runs (
                 trigger_type, source, is_demo, status, batch_fingerprint,
                 started_at, finished_at, total_received, unique_items_count, new_observations_count,
-                observed_at, covered_keywords_json, coverage_complete, model_snapshot_json
-            ) VALUES (?, ?, ?, 'success', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                observed_at, covered_keywords_json, coverage_complete, model_snapshot_json, failed_keywords_json
+            ) VALUES (?, ?, ?, 'success', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trigger_type,
@@ -149,6 +151,7 @@ def ingest_samples(
                 json.dumps(batch.covered_keywords, ensure_ascii=False) if batch is not None else "[]",
                 int(batch.coverage_complete) if batch is not None else 0,
                 json.dumps(batch.model_snapshot, ensure_ascii=False) if batch is not None else "[]",
+                json.dumps(batch.failed_keywords, ensure_ascii=False) if batch is not None else "[]",
             ),
         )
         run_id = int(cursor.lastrowid)
@@ -437,6 +440,28 @@ def get_product_history(
     return [_row_to_observation(row) for row in rows]
 
 
+def record_batch_failure(
+    conn: sqlite3.Connection, *, batch: BatchMetadata, trigger_type: str,
+    source: str, is_demo: bool, error: ApiError,
+) -> None:
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO collection_runs (
+            trigger_type, source, is_demo, status, observed_at, started_at, finished_at,
+            covered_keywords_json, model_snapshot_json, failed_keywords_json, error_message
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            trigger_type, source, int(is_demo),
+            "interrupted" if error.error["code"] == "interrupted" else "failed",
+            batch.observed_at, now, now, json.dumps(batch.covered_keywords, ensure_ascii=False),
+            json.dumps(batch.model_snapshot, ensure_ascii=False),
+            json.dumps(batch.failed_keywords, ensure_ascii=False), error.error["message"],
+        ),
+    )
+
+
 def capture_run_v1(row: sqlite3.Row) -> CaptureRunV1:
     complete = bool(row["coverage_complete"])
     status = row["status"]
@@ -449,6 +474,7 @@ def capture_run_v1(row: sqlite3.Row) -> CaptureRunV1:
         observed_at=response_timestamp(row["observed_at"] or row["started_at"]),
         covered_keywords=json_loads_list(row["covered_keywords_json"]),
         coverage_complete=complete,
+        failed_keywords=json_loads_list(row["failed_keywords_json"]),
         status=status,
         observation_count=(
             row["dataset_observation_count"]

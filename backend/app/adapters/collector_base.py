@@ -28,6 +28,19 @@ class NormalizedSample:
     detail_source: bool = False
 
 
+@dataclass(slots=True)
+class CaptureResult:
+    samples: list[NormalizedSample]
+    covered_keywords: list[str]
+    failed_keywords: list[str]
+    observed_at: str
+
+
+class CaptureAdapter(Protocol):
+    def capture(self, *, keywords: list[str]) -> CaptureResult:
+        ...
+
+
 class CollectorAdapter(Protocol):
     """Protocol for pluggable data collection adapters."""
 

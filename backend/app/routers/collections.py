@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from typing import Annotated
+
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
 from app.schemas import (
     CollectionRunOut,
@@ -11,12 +14,15 @@ from app.schemas import (
     CollectionStatusOut,
     TriggerCollectionRequest,
 )
+from app.services.capture_service import SOURCES, enqueue_capture
 from app.services.ingestion_service import list_runs
 from app.services.ranking_service import build_collection_status
 from app.services.scheduler_service import (
+    get_capture_schedule,
     get_collection_settings,
     load_demo_workspace,
     trigger_collection,
+    update_capture_schedule,
     update_collection_settings,
 )
 
@@ -95,3 +101,53 @@ def post_load_demo(request: Request) -> dict:
             + (import_res.message if import_res else "")
         ),
     }
+
+v1_router = APIRouter(prefix="/api/v1", tags=["collections"])
+
+
+class CaptureRequest(BaseModel):
+    source_id: Annotated[str, Field(min_length=1, max_length=128)]
+
+
+class CaptureScheduleRequest(CaptureRequest):
+    enabled: bool
+    timezone: Annotated[str, Field(min_length=1, max_length=128)]
+    local_time: Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
+@v1_router.get("/capture-sources")
+def get_capture_sources(request: Request) -> dict:
+    fixtures = request.app.state.settings.fixtures_dir
+    items = []
+    for source_id, source in SOURCES.items():
+        path = (fixtures / source.fixture).resolve()
+        available = path.parent == fixtures.resolve() and path.is_file()
+        items.append({
+            "id": source_id, "name": source.name, "dataset": source.dataset,
+            "available": available, "unavailable_reason": None if available else "找不到离线样本文件",
+        })
+    return {"items": items}
+
+
+@v1_router.get("/capture-schedule")
+def get_capture_schedule_route(request: Request) -> dict:
+    return get_capture_schedule(request.app.state.settings.db_path)
+
+
+@v1_router.put("/capture-schedule")
+def put_capture_schedule_route(request: Request, payload: CaptureScheduleRequest) -> dict:
+    return update_capture_schedule(
+        request.app.state.settings.db_path, enabled=payload.enabled, source_id=payload.source_id,
+        timezone_name=payload.timezone, local_time=payload.local_time,
+    )
+
+
+@v1_router.post("/capture-runs", status_code=202)
+def post_capture_run(
+    request: Request, payload: CaptureRequest,
+    idempotency_key: Annotated[str | None, Header(min_length=1, max_length=200)] = None,
+) -> dict:
+    return {"job_id": enqueue_capture(
+        request.app.state.settings.db_path, source_id=payload.source_id,
+        trigger="capture_manual", idempotency_key=idempotency_key,
+    )}

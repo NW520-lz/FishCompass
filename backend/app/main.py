@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from contextlib import asynccontextmanager
 from functools import partial
@@ -18,26 +17,38 @@ from app.api_errors import install_error_handlers
 from app.config import Settings
 from app.db import init_db
 from app.routers import collections, drafts, listings, models, opportunities, samples, v1
+from app.services.capture_service import prepare_capture, record_capture_failure
 from app.services.import_service import prepare_import, record_import_failure
 from app.services.jobs_service import JobQueue
-from app.services.scheduler_service import run_scheduler_tick
+from app.services.scheduler_service import run_capture_scheduler_tick, run_scheduler_tick
 
 logger = logging.getLogger(__name__)
 
 
-async def _scheduler_loop(settings: Settings) -> None:
-    while True:
+async def _scheduler_loop(settings: Settings, stop: asyncio.Event) -> None:
+    while not stop.is_set():
         try:
-            run_scheduler_tick(settings.db_path, settings.fixtures_dir)
+            await asyncio.to_thread(run_capture_scheduler_tick, settings.db_path)
         except Exception:
-            logger.exception("Scheduled collection tick failed unexpectedly")
-        await asyncio.sleep(max(5, settings.scheduler_poll_seconds))
+            logger.exception("Scheduled v1 capture tick failed unexpectedly")
+        try:
+            await asyncio.to_thread(run_scheduler_tick, settings.db_path, settings.fixtures_dir)
+        except Exception:
+            logger.exception("Scheduled prototype collection tick failed unexpectedly")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=max(5, settings.scheduler_poll_seconds))
+        except TimeoutError:
+            continue
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     app_settings = settings or Settings()
     jobs = JobQueue(app_settings.db_path)
     jobs.register("import", partial(prepare_import, app_settings.db_path), on_failure=record_import_failure)
+    jobs.register(
+        "capture", partial(prepare_capture, app_settings.db_path, app_settings.fixtures_dir),
+        on_failure=record_capture_failure,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -50,17 +61,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         jobs.recover_interrupted()
         stop_jobs = asyncio.Event()
         jobs_task = asyncio.create_task(jobs.run(stop_jobs))
+        stop_scheduler = asyncio.Event()
         scheduler_task: asyncio.Task | None = None
         if app_settings.enable_scheduler:
-            scheduler_task = asyncio.create_task(_scheduler_loop(app_settings))
+            scheduler_task = asyncio.create_task(_scheduler_loop(app_settings, stop_scheduler))
         try:
             yield
         finally:
-            stop_jobs.set()
             if scheduler_task is not None:
-                scheduler_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await scheduler_task
+                stop_scheduler.set()
+                await scheduler_task
+            stop_jobs.set()
             await jobs_task
 
     app = FastAPI(
@@ -91,6 +102,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(drafts.router)
     app.include_router(listings.router)
     app.include_router(v1.router)
+    app.include_router(collections.v1_router)
 
     dist_dir: Path = app_settings.frontend_dist_dir
     if dist_dir.is_dir():

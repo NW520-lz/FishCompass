@@ -56,6 +56,21 @@ CREATE TABLE IF NOT EXISTS job_idempotency (
     PRIMARY KEY (route, key)
 );
 
+CREATE TABLE IF NOT EXISTS capture_schedule (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    source_id TEXT NOT NULL DEFAULT 'offline-day1',
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    local_time TEXT NOT NULL DEFAULT '09:00'
+);
+
+INSERT OR IGNORE INTO capture_schedule (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS scheduled_capture_days (
+    local_day TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id)
+);
+
 CREATE TABLE IF NOT EXISTS collection_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trigger_type TEXT NOT NULL,
@@ -230,6 +245,7 @@ def init_db(db_path: Path, default_ai_base_url: str = "", default_ai_key: str = 
             "covered_keywords_json": "TEXT NOT NULL DEFAULT '[]'",
             "coverage_complete": "INTEGER NOT NULL DEFAULT 0",
             "model_snapshot_json": "TEXT NOT NULL DEFAULT '[]'",
+            "failed_keywords_json": "TEXT NOT NULL DEFAULT '[]'",
         })
         ensure_columns(conn, "monitored_models", {
             "monitoring_enabled": "INTEGER NOT NULL DEFAULT 0",
