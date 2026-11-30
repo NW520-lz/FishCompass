@@ -22,6 +22,10 @@ class NormalizedSample:
     observed_at: str = ""
     matched_keywords: list[str] = field(default_factory=list)
     is_demo: bool = False
+    price_fen: int | None = None
+    description: str | None = None
+    cover_url: str | None = None
+    detail_source: bool = False
 
 
 class CollectorAdapter(Protocol):

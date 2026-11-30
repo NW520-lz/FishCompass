@@ -69,6 +69,39 @@ class JsonImportRequest(BaseModel):
     is_demo: bool = False
 
 
+Dataset = Literal["market", "demo"]
+
+
+class CaptureRunV1(BaseModel):
+    id: str
+    dataset: Dataset
+    source_name: str
+    observed_at: str
+    covered_keywords: list[str]
+    coverage_complete: bool
+    status: Literal["running", "succeeded", "partial", "failed", "interrupted"]
+    observation_count: int
+    started_at: str
+    finished_at: str | None = None
+
+
+class ObservationV1(BaseModel):
+    id: str
+    run_id: str
+    item_id: str
+    title: str
+    listing_url: str
+    dataset: Dataset
+    source_name: str
+    seller_id: str | None
+    price_fen: int | None
+    want_count: int | None
+    view_count: int | None
+    description: str | None
+    cover_url: str | None
+    observed_at: str
+
+
 class ModelBase(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     category: Literal["llm", "video", "other"] = "llm"

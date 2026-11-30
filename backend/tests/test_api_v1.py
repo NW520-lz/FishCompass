@@ -1,0 +1,168 @@
+"""HTTP contract tests for the v1 backend."""
+
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
+
+from fastapi.testclient import TestClient
+
+from app.db import get_connection
+from app.main import create_app
+
+
+def await_job(client, response, expected="succeeded"):
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        result = client.get(f"/api/v1/jobs/{job_id}")
+        assert result.status_code == 200, result.text
+        job = result.json()
+        if job["status"] in {"succeeded", "failed"}:
+            assert job["status"] == expected, job
+            return job
+        sleep(0.02)
+    raise AssertionError(f"job did not finish: {job_id}")
+
+
+def submit_import(client, stamp, content, *, dataset="demo", key=None, extension="csv", **fields):
+    return client.post(
+        "/api/v1/imports",
+        files={"file": (f"observations.{extension}", content)},
+        data={"dataset": dataset, "source_name": "pytest", "observed_at": stamp, **fields},
+        headers={"Idempotency-Key": key} if key else {},
+    )
+
+
+def csv_sample(wants="", repeat=False):
+    row = f"abc,Example,https://www.goofish.com/item?id=abc,s,2900,{wants}\n"
+    return f"item_id,title,listing_url,seller_id,price_fen,want_count\n{row}{row if repeat else ''}".encode()
+
+
+def test_v1_import_history_keeps_zero_and_null(client):
+    for day, wants in [(2, "0"), (1, "")]:
+        stamp = f"2026-11-0{day}T01:00:00Z"
+        content = csv_sample(wants, repeat=True)
+        key = f"import-day-{day}"
+        response = submit_import(client, stamp, content, key=key)
+        assert isinstance(await_job(client, response)["result"]["run_id"], str)
+        assert submit_import(client, stamp, content, key=key).json() == response.json()
+    response = client.get("/api/v1/observations", params={"item_id": "abc", "dataset": "demo"})
+    history = response.json()["items"]
+    assert [row["want_count"] for row in history] == [0, None]
+    assert all(row["price_fen"] == 2900 for row in history)
+    assert all(row["listing_url"] == "https://www.goofish.com/item?id=abc" for row in history)
+
+    equivalent_json = b'[{"item_id":"abc","title":"Example","listing_url":"https://www.goofish.com/item?id=abc","seller_id":"s","price_fen":2900,"want_count":0}]'
+    job = await_job(client, submit_import(client, "2026-11-02T09:00:00+08:00", equivalent_json, extension="json"))
+    assert job["result"]["run_id"] == history[0]["run_id"]
+    runs = client.get("/api/v1/capture-runs", params={"dataset": "demo"}).json()["items"]
+    assert [row["observed_at"] for row in runs] == ["2026-11-02T01:00:00+00:00", "2026-11-01T01:00:00+00:00"]
+    assert [row["observation_count"] for row in runs] == [1, 1]
+    assert [row["status"] for row in runs] == ["partial", "partial"]
+
+
+def test_v1_import_concurrent_idempotency_and_conflict(client):
+    stamp = "2026-11-03T01:00:00Z"
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        responses = list(executor.map(lambda _: submit_import(client, stamp, csv_sample(), key="same"), range(4)))
+    await_job(client, responses[0])
+    assert all(response.status_code == 202 and response.json() == responses[0].json() for response in responses)
+    conflict = submit_import(client, stamp, csv_sample("1"), key="same")
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "idempotency_conflict"
+
+
+def test_v1_import_history_isolated_from_demo_and_preserves_row_times(client):
+    market = await_job(client, submit_import(client, "2026-11-01T01:00:00Z", csv_sample("7"), dataset="market"))
+    upload = b'[{"item_id":"abc","title":"Example","listing_url":"https://www.goofish.com/item?id=abc","price_fen":1299,"want_count":0,"description":"Reference","cover_url":"https://example.test/cover","observed_at":"2026-11-03T09:00:00+08:00","is_demo":false,"source":"ignore"}]'
+    demo = await_job(client, submit_import(client, "2026-11-04T01:00:00Z", upload, extension="json"))
+    demo_run = demo["result"]["run_id"]
+    market_run = market["result"]["run_id"]
+    assert demo_run != market_run
+    market_history = client.get("/api/v1/observations", params={"item_id": "abc"}).json()["items"]
+    assert [item["run_id"] for item in market_history] == [market_run]
+    demo_history = client.get("/api/v1/observations", params={"run_id": demo_run}).json()["items"]
+    assert len(demo_history) == 1
+    item = demo_history[0]
+    assert item["dataset"] == "demo"
+    assert item["source_name"] == "pytest"
+    assert item["observed_at"] == "2026-11-03T01:00:00+00:00"
+    assert item["description"] == "Reference"
+    assert item["cover_url"] == "https://example.test/cover"
+    products = client.get("/api/products", params={"is_demo": False}).json()
+    assert [p["latest_want_count"] for p in products] == [7]
+    assert [p["observation_count"] for p in products] == [1]
+
+
+def test_v1_import_validation_and_errors(client):
+    invalid = submit_import(client, "2026-11-01T01:00:00", csv_sample())
+    assert invalid.status_code == 422
+    assert "observed_at" in invalid.json()["error"]["fields"]
+    invalid_rows = await_job(
+        client, submit_import(client, "2026-11-01T01:00:00Z", b'[1]', extension="json"), expected="failed"
+    )
+    assert invalid_rows["error"]["code"] == "invalid_import"
+    bad_price = csv_sample().replace(b"2900", b"29.5")
+    await_job(client, submit_import(client, "2026-11-01T01:00:00Z", bad_price), expected="failed")
+    for path, status in [
+        ("/api/v1/jobs/missing", 404),
+        ("/api/v1/observations?run_id=999", 404),
+        ("/api/v1/observations", 422),
+        ("/api/v1/nonexistent", 404),
+    ]:
+        response = client.get(path)
+        assert response.status_code == status
+        assert set(response.json()["error"]) == {"code", "message", "fields"}
+
+
+def test_v1_completed_job_survives_restart_and_upload_is_cleared(client, test_settings):
+    response = submit_import(client, "2026-11-01T01:00:00Z", csv_sample(), key="restart")
+    job = await_job(client, response)
+    with TestClient(create_app(test_settings)) as restarted:
+        assert restarted.get(f"/api/v1/jobs/{job['id']}").json() == job
+        retry = submit_import(restarted, "2026-11-01T01:00:00Z", csv_sample(), key="restart")
+        assert retry.json() == response.json()
+    with get_connection(test_settings.db_path) as conn:
+        assert conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job["id"],)).fetchone()[0] == "{}"
+
+
+def test_v1_startup_resumes_queued_import_and_marks_running_interrupted(test_settings):
+    import base64
+
+    from app.db import init_db
+
+    init_db(test_settings.db_path)
+    app = create_app(test_settings)
+    queue = app.state.jobs
+
+    def payload(stamp):
+        return {
+            "file_format": "csv",
+            "dataset": "demo",
+            "source_name": "pytest",
+            "batch": {"observed_at": stamp},
+            "content": base64.b64encode(csv_sample()).decode("ascii"),
+        }
+
+    running = queue.enqueue("import", payload("2026-11-01T01:00:00+00:00"), route="/api/v1/imports")
+    queued = queue.enqueue("import", payload("2026-11-02T01:00:00+00:00"), route="/api/v1/imports")
+    assert queue._claim().id == running
+
+    with TestClient(create_app(test_settings)) as restarted:
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            response = restarted.get(f"/api/v1/jobs/{queued}")
+            assert response.status_code == 200
+            if response.json()["status"] == "succeeded":
+                break
+            sleep(0.02)
+        else:
+            raise AssertionError("queued job was not resumed")
+        interrupted = restarted.get(f"/api/v1/jobs/{running}").json()
+        assert interrupted["status"] == "failed"
+        assert interrupted["error"]["code"] == "interrupted"
+        runs = restarted.get("/api/v1/capture-runs", params={"dataset": "demo"}).json()["items"]
+        assert [(run["status"], run["observation_count"]) for run in runs] == [
+            ("partial", 1),
+            ("interrupted", 0),
+        ]

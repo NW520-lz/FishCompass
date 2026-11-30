@@ -3,12 +3,32 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from app.adapters.collector_base import NormalizedSample
+from app.api_errors import ApiError, response_timestamp
 from app.db import get_connection, json_loads_list, utc_now_iso
-from app.schemas import CollectionRunOut, ImportResultOut, ProductObservationOut, ProductSummaryOut
-from app.services.normalization import compute_batch_fingerprint, deduplicate_samples
+from app.schemas import (
+    CaptureRunV1,
+    CollectionRunOut,
+    Dataset,
+    ImportResultOut,
+    ObservationV1,
+    ProductObservationOut,
+    ProductSummaryOut,
+)
+from app.services.normalization import compute_batch_fingerprint, deduplicate_samples, legacy_price_to_fen
+
+
+@dataclass(frozen=True)
+class BatchMetadata:
+    observed_at: str
+    covered_keywords: list[str] = field(default_factory=list)
+    coverage_complete: bool = False
+    model_snapshot: list[dict] = field(default_factory=list)
 
 
 def _row_to_run(row) -> CollectionRunOut:
@@ -54,20 +74,25 @@ def ingest_samples(
     source: str,
     is_demo: bool,
     run_at: str | None = None,
+    batch: BatchMetadata | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> ImportResultOut:
     """Ingest a batch of samples idempotently and update product snapshots."""
     if not samples:
         raise ValueError("样本列表为空，无法入库")
 
-    deduped = deduplicate_samples(samples)
+    deduped = deduplicate_samples(samples, prefer_details=batch is not None)
     fingerprint = compute_batch_fingerprint(
         source=source,
         is_demo=is_demo,
         deduped_samples=deduped,
+        metadata=asdict(batch) if batch is not None else None,
     )
     now = run_at or utc_now_iso()
 
-    with get_connection(db_path) as conn:
+    with (nullcontext(connection) if connection is not None else get_connection(db_path)) as conn:
+        if connection is None:
+            conn.execute("BEGIN IMMEDIATE")
         existing_run = conn.execute(
             """
             SELECT * FROM collection_runs
@@ -91,8 +116,9 @@ def ingest_samples(
             """
             INSERT INTO collection_runs (
                 trigger_type, source, is_demo, status, batch_fingerprint,
-                started_at, finished_at, total_received, unique_items_count, new_observations_count, error_message
-            ) VALUES (?, ?, ?, 'success', ?, ?, ?, ?, ?, ?, NULL)
+                started_at, finished_at, total_received, unique_items_count, new_observations_count,
+                observed_at, covered_keywords_json, coverage_complete, model_snapshot_json
+            ) VALUES (?, ?, ?, 'success', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trigger_type,
@@ -104,6 +130,10 @@ def ingest_samples(
                 len(samples),
                 len(deduped),
                 len(deduped),
+                batch.observed_at if batch is not None else None,
+                json.dumps(batch.covered_keywords, ensure_ascii=False) if batch is not None else "[]",
+                int(batch.coverage_complete) if batch is not None else 0,
+                json.dumps(batch.model_snapshot, ensure_ascii=False) if batch is not None else "[]",
             ),
         )
         run_id = int(cursor.lastrowid)
@@ -112,73 +142,54 @@ def ingest_samples(
             obs_time = item.observed_at or now
             kw_json = json.dumps(item.matched_keywords, ensure_ascii=False)
 
-            existing_product = conn.execute(
-                "SELECT item_id, first_observed_at, observation_count FROM products WHERE item_id = ?",
-                (item.item_id,),
-            ).fetchone()
-            if existing_product is None:
-                conn.execute(
-                    """
-                    INSERT INTO products (
-                        item_id, latest_title, latest_url, latest_seller_id, latest_seller_name,
-                        latest_price, latest_want_count, latest_view_count, latest_source, is_demo,
-                        first_observed_at, last_observed_at, observation_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                    """,
-                    (
-                        item.item_id,
-                        item.title,
-                        item.url,
-                        item.seller_id,
-                        item.seller_name,
-                        item.price,
-                        item.want_count,
-                        item.view_count,
-                        item.source or source,
-                        1 if (item.is_demo or is_demo) else 0,
-                        obs_time,
-                        obs_time,
-                    ),
+            row_demo = is_demo if batch is not None else (item.is_demo or is_demo)
+
+            conn.execute(
+                """
+                INSERT INTO products (
+                    item_id, latest_title, latest_url, latest_seller_id, latest_seller_name,
+                    latest_price, latest_want_count, latest_view_count, latest_source, is_demo,
+                    first_observed_at, last_observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (item_id) DO UPDATE SET
+                    latest_title = excluded.latest_title,
+                    latest_url = excluded.latest_url,
+                    latest_seller_id = excluded.latest_seller_id,
+                    latest_seller_name = excluded.latest_seller_name,
+                    latest_price = excluded.latest_price,
+                    latest_want_count = excluded.latest_want_count,
+                    latest_view_count = excluded.latest_view_count,
+                    latest_source = excluded.latest_source,
+                    is_demo = excluded.is_demo,
+                    last_observed_at = excluded.last_observed_at
+                WHERE excluded.is_demo < products.is_demo OR (
+                    excluded.is_demo = products.is_demo
+                    AND julianday(excluded.last_observed_at) >= julianday(products.last_observed_at)
                 )
-            else:
-                conn.execute(
-                    """
-                    UPDATE products
-                    SET latest_title = ?,
-                        latest_url = ?,
-                        latest_seller_id = ?,
-                        latest_seller_name = ?,
-                        latest_price = ?,
-                        latest_want_count = ?,
-                        latest_view_count = ?,
-                        latest_source = ?,
-                        is_demo = ?,
-                        last_observed_at = ?,
-                        observation_count = observation_count + 1
-                    WHERE item_id = ?
-                    """,
-                    (
-                        item.title,
-                        item.url,
-                        item.seller_id,
-                        item.seller_name,
-                        item.price,
-                        item.want_count,
-                        item.view_count,
-                        item.source or source,
-                        1 if (item.is_demo or is_demo) else 0,
-                        obs_time,
-                        item.item_id,
-                    ),
-                )
+                """,
+                (
+                    item.item_id,
+                    item.title,
+                    item.url,
+                    item.seller_id,
+                    item.seller_name,
+                    item.price,
+                    item.want_count,
+                    item.view_count,
+                    item.source or source,
+                    int(row_demo),
+                    obs_time,
+                    obs_time,
+                ),
+            )
 
             conn.execute(
                 """
                 INSERT INTO product_observations (
                     run_id, item_id, title, url, seller_id, seller_name,
                     price, want_count, view_count, source, is_demo,
-                    matched_keywords_json, observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    matched_keywords_json, observed_at, price_fen, description, cover_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -191,9 +202,12 @@ def ingest_samples(
                     item.want_count,
                     item.view_count,
                     item.source or source,
-                    1 if (item.is_demo or is_demo) else 0,
+                    int(row_demo),
                     kw_json,
                     obs_time,
+                    item.price_fen,
+                    item.description,
+                    item.cover_url,
                 ),
             )
 
@@ -276,47 +290,42 @@ def list_products(
 ) -> list[ProductSummaryOut]:
     """List deduplicated products with latest metrics and matched keywords."""
     with get_connection(db_path) as conn:
-        if run_id is not None:
-            rows = conn.execute(
-                """
-                SELECT p.*, po.title AS run_title, po.url AS run_url, po.seller_id AS run_seller_id,
-                       po.seller_name AS run_seller_name, po.price AS run_price,
-                       po.want_count AS run_want_count, po.view_count AS run_view_count,
-                       po.source AS run_source, po.is_demo AS run_is_demo,
-                       po.matched_keywords_json, po.observed_at AS run_observed_at
-                FROM product_observations po
-                JOIN products p ON p.item_id = po.item_id
-                WHERE po.run_id = ?
-                ORDER BY po.observed_at DESC, po.id DESC
-                """,
-                (run_id,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT p.*,
-                       (SELECT po.matched_keywords_json
-                        FROM product_observations po
-                        WHERE po.item_id = p.item_id
-                        ORDER BY po.observed_at DESC, po.id DESC LIMIT 1) AS matched_keywords_json
-                FROM products p
-                ORDER BY p.last_observed_at DESC, p.item_id ASC
-                """
-            ).fetchall()
+        rows = conn.execute(
+            """
+            WITH history AS (
+                SELECT *,
+                    FIRST_VALUE(observed_at) OVER (
+                        PARTITION BY item_id, is_demo ORDER BY julianday(observed_at), id
+                    ) AS first_observed_at,
+                    COUNT(*) OVER (PARTITION BY item_id, is_demo) AS observation_count
+                FROM product_observations
+                WHERE (? IS NULL OR is_demo = ?)
+            ), latest AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY item_id ORDER BY is_demo, julianday(observed_at) DESC, id DESC
+                ) AS choice
+                FROM history
+                WHERE (? IS NULL OR run_id = ?)
+            )
+            SELECT * FROM latest WHERE choice = 1
+            ORDER BY julianday(observed_at) DESC, item_id
+            """,
+            (is_demo, is_demo, run_id, run_id),
+        ).fetchall()
 
     results: list[ProductSummaryOut] = []
     q_low = q.strip().lower()
     src_low = source.strip().lower()
     for row in rows:
-        title = row["run_title"] if run_id is not None else row["latest_title"]
-        url = row["run_url"] if run_id is not None else row["latest_url"]
-        seller_id = row["run_seller_id"] if run_id is not None else row["latest_seller_id"]
-        seller_name = row["run_seller_name"] if run_id is not None else row["latest_seller_name"]
-        price = row["run_price"] if run_id is not None else row["latest_price"]
-        want_count = row["run_want_count"] if run_id is not None else row["latest_want_count"]
-        view_count = row["run_view_count"] if run_id is not None else row["latest_view_count"]
-        row_source = row["run_source"] if run_id is not None else row["latest_source"]
-        row_demo = bool(row["run_is_demo"] if run_id is not None else row["is_demo"])
+        title = row["title"]
+        url = row["url"]
+        seller_id = row["seller_id"]
+        seller_name = row["seller_name"]
+        price = row["price"]
+        want_count = row["want_count"]
+        view_count = row["view_count"]
+        row_source = row["source"]
+        row_demo = bool(row["is_demo"])
         keywords = json_loads_list(row["matched_keywords_json"])
 
         if q_low:
@@ -326,8 +335,6 @@ def list_products(
             if q_low not in haystack:
                 continue
         if src_low and src_low not in row_source.lower():
-            continue
-        if is_demo is not None and row_demo != is_demo:
             continue
         if missing_only and (
             seller_id is not None
@@ -350,7 +357,7 @@ def list_products(
                 latest_source=row_source,
                 is_demo=row_demo,
                 first_observed_at=row["first_observed_at"],
-                last_observed_at=row["run_observed_at"] if run_id is not None else row["last_observed_at"],
+                last_observed_at=row["observed_at"],
                 observation_count=row["observation_count"],
                 matched_keywords=keywords,
             )
@@ -358,14 +365,94 @@ def list_products(
     return results
 
 
-def get_product_history(db_path: Path, item_id: str) -> list[ProductObservationOut]:
+def get_product_history(
+    db_path: Path, item_id: str, *, is_demo: bool | None = None
+) -> list[ProductObservationOut]:
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT * FROM product_observations
-            WHERE item_id = ?
-            ORDER BY observed_at DESC, id DESC
+            WHERE item_id = ? AND is_demo = COALESCE(?, (
+                SELECT min(is_demo) FROM product_observations WHERE item_id = ?
+            ))
+            ORDER BY julianday(observed_at) DESC, id DESC
             """,
-            (item_id,),
+            (item_id, is_demo, item_id),
         ).fetchall()
     return [_row_to_observation(row) for row in rows]
+
+
+def capture_run_v1(row: sqlite3.Row) -> CaptureRunV1:
+    complete = bool(row["coverage_complete"])
+    status = row["status"]
+    if status == "success":
+        status = "succeeded" if complete else "partial"
+    return CaptureRunV1(
+        id=str(row["id"]),
+        dataset="demo" if row["is_demo"] else "market",
+        source_name=row["source"],
+        observed_at=response_timestamp(row["observed_at"] or row["started_at"]),
+        covered_keywords=json_loads_list(row["covered_keywords_json"]),
+        coverage_complete=complete,
+        status=status,
+        observation_count=row["new_observations_count"],
+        started_at=response_timestamp(row["started_at"]),
+        finished_at=response_timestamp(row["finished_at"]) if row["finished_at"] else None,
+    )
+
+
+def list_capture_runs_v1(db_path: Path, dataset: Dataset) -> list[CaptureRunV1]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM collection_runs WHERE is_demo = ?
+            ORDER BY julianday(COALESCE(observed_at, started_at)) DESC, observed_at DESC, id DESC
+            """,
+            (int(dataset == "demo"),),
+        ).fetchall()
+    return [capture_run_v1(row) for row in rows]
+
+
+def observation_v1(row: sqlite3.Row) -> ObservationV1:
+    return ObservationV1(
+        id=str(row["id"]),
+        run_id=str(row["run_id"]),
+        item_id=row["item_id"],
+        title=row["title"],
+        listing_url=row["url"],
+        dataset="demo" if row["run_is_demo"] else "market",
+        source_name=row["run_source"],
+        seller_id=row["seller_id"],
+        price_fen=row["price_fen"] if row["price_fen"] is not None else legacy_price_to_fen(row["price"]),
+        want_count=row["want_count"],
+        view_count=row["view_count"],
+        description=row["description"],
+        cover_url=row["cover_url"],
+        observed_at=response_timestamp(
+            row["observed_at"],
+            fallback=row["batch_observed_at"] if "batch_observed_at" in row.keys() else None,
+        ),
+    )
+
+
+def list_observations_v1(
+    db_path: Path, *, run_id: int | None, item_id: str | None, dataset: Dataset | None
+) -> list[ObservationV1]:
+    with get_connection(db_path) as conn:
+        if run_id is not None:
+            match = conn.execute("SELECT is_demo FROM collection_runs WHERE id = ?", (run_id,)).fetchone()
+            if match is None or (dataset is not None and match["is_demo"] != int(dataset == "demo")):
+                raise ApiError(404, "capture_run_not_found", "批次不存在")
+        rows = conn.execute(
+            """
+            SELECT po.*, cr.source AS run_source, cr.is_demo AS run_is_demo,
+                COALESCE(cr.observed_at, cr.started_at) AS batch_observed_at
+            FROM product_observations po JOIN collection_runs cr ON cr.id = po.run_id
+            WHERE ((? IS NOT NULL AND cr.id = ?) OR (? IS NULL AND cr.is_demo = ?))
+                AND (? IS NULL OR po.item_id = ?)
+            ORDER BY julianday(COALESCE(cr.observed_at, cr.started_at)) DESC, cr.observed_at DESC, cr.id DESC,
+                julianday(po.observed_at) DESC, po.id DESC
+            """,
+            (run_id, run_id, run_id, int(dataset == "demo"), item_id, item_id),
+        ).fetchall()
+    return [observation_v1(row) for row in rows]

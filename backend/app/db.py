@@ -34,6 +34,28 @@ def get_connection(db_path: Path) -> Iterator[sqlite3.Connection]:
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    error_json TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
+
+CREATE TABLE IF NOT EXISTS job_idempotency (
+    route TEXT NOT NULL,
+    key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    job_id TEXT NOT NULL REFERENCES jobs(id),
+    PRIMARY KEY (route, key)
+);
+
 CREATE TABLE IF NOT EXISTS collection_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trigger_type TEXT NOT NULL,
@@ -180,11 +202,31 @@ CREATE TABLE IF NOT EXISTS test_metrics_daily (
 """
 
 
+def ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    """Apply additive migrations using schema identifiers supplied by the application."""
+    current_columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for name, definition in columns.items():
+        if name not in current_columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
 def init_db(db_path: Path, default_ai_base_url: str = "", default_ai_key: str = "", default_ai_model: str = "deepseek-chat") -> None:
     """Create tables and ensure singleton configuration rows exist."""
     now = utc_now_iso()
     with get_connection(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        conn.execute("BEGIN IMMEDIATE")
+        ensure_columns(conn, "collection_runs", {
+            "observed_at": "TEXT",
+            "covered_keywords_json": "TEXT NOT NULL DEFAULT '[]'",
+            "coverage_complete": "INTEGER NOT NULL DEFAULT 0",
+            "model_snapshot_json": "TEXT NOT NULL DEFAULT '[]'",
+        })
+        ensure_columns(conn, "product_observations", {
+            "price_fen": "INTEGER",
+            "description": "TEXT",
+            "cover_url": "TEXT",
+        })
         conn.execute(
             """
             INSERT OR IGNORE INTO collection_settings

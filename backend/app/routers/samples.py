@@ -94,5 +94,7 @@ def get_products(
 
 
 @router.get("/api/products/{item_id}/history", response_model=list[ProductObservationOut])
-def get_item_history(request: Request, item_id: str) -> list[ProductObservationOut]:
-    return get_product_history(request.app.state.settings.db_path, item_id)
+def get_item_history(
+    request: Request, item_id: str, is_demo: bool | None = Query(None),
+) -> list[ProductObservationOut]:
+    return get_product_history(request.app.state.settings.db_path, item_id, is_demo=is_demo)

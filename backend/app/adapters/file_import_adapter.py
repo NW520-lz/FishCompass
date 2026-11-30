@@ -5,10 +5,12 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
 from app.adapters.collector_base import NormalizedSample
+from app.api_errors import utc_timestamp
 
 
 MISSING_TOKENS = {"", "null", "none", "nil", "na", "n/a", "-", "—", "未知"}
@@ -237,3 +239,77 @@ def parse_json_bytes(
         default_source=default_source,
         default_is_demo=default_is_demo,
     )
+
+
+
+def _v1_string(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} 必须为字符串")
+    return value.strip() or None
+
+
+def _v1_integer(value: Any, field: str) -> int | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        number = int(value)
+    else:
+        raise ValueError(f"{field} 必须为非负整数")
+    if not 0 <= number <= 2**63 - 1:
+        raise ValueError(f"{field} 超出整数范围")
+    return number
+
+
+def parse_v1_import(
+    content: bytes, *, file_format: str, source: str, is_demo: bool, observed_at: str
+) -> list[NormalizedSample]:
+    """Read the documented observation rows without allowing row-level dataset/source overrides."""
+    text = content.decode("utf-8-sig")
+    if file_format == "csv":
+        reader = csv.DictReader(io.StringIO(text), strict=True)
+        if reader.fieldnames is None:
+            raise ValueError("CSV 文件缺少表头")
+        records = list(reader)
+    else:
+        records = json.loads(text)
+        if not isinstance(records, list):
+            raise ValueError("JSON 必须是商品对象数组")
+    if not records:
+        raise ValueError("文件中没有商品行")
+
+    samples = []
+    for index, row in enumerate(records, start=1):
+        try:
+            if not isinstance(row, dict) or None in row:
+                raise ValueError("商品行格式无效")
+            item_id = _v1_string(row.get("item_id"), "item_id")
+            title = _v1_string(row.get("title"), "title")
+            url = _v1_string(row.get("listing_url"), "listing_url")
+            if not item_id or not title or not url:
+                raise ValueError("每条样本必须包含 item_id、title 和 listing_url")
+            price_fen = _v1_integer(row.get("price_fen"), "price_fen")
+            row_observed_at = _v1_string(row.get("observed_at"), "observed_at")
+            samples.append(
+                NormalizedSample(
+                    item_id=item_id,
+                    title=title,
+                    url=url,
+                    seller_id=_v1_string(row.get("seller_id"), "seller_id"),
+                    price=price_fen / 100 if price_fen is not None else None,
+                    price_fen=price_fen,
+                    want_count=_v1_integer(row.get("want_count"), "want_count"),
+                    view_count=_v1_integer(row.get("view_count"), "view_count"),
+                    description=_v1_string(row.get("description"), "description"),
+                    cover_url=_v1_string(row.get("cover_url"), "cover_url"),
+                    source=source,
+                    observed_at=utc_timestamp(row_observed_at) if row_observed_at else observed_at,
+                    is_demo=is_demo,
+                )
+            )
+        except ValueError as exc:
+            raise ValueError(f"商品行 {index}: {exc}") from exc
+    return samples

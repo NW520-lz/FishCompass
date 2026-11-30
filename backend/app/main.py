@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -13,9 +14,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api_errors import install_error_handlers
 from app.config import Settings
 from app.db import init_db
-from app.routers import collections, drafts, listings, models, opportunities, samples
+from app.routers import collections, drafts, listings, models, opportunities, samples, v1
+from app.services.import_service import prepare_import, record_import_failure
+from app.services.jobs_service import JobQueue
 from app.services.scheduler_service import run_scheduler_tick
 
 logger = logging.getLogger(__name__)
@@ -32,6 +36,8 @@ async def _scheduler_loop(settings: Settings) -> None:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     app_settings = settings or Settings()
+    jobs = JobQueue(app_settings.db_path)
+    jobs.register("import", partial(prepare_import, app_settings.db_path), on_failure=record_import_failure)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -41,16 +47,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             default_ai_key=app_settings.openai_api_key,
             default_ai_model=app_settings.openai_model,
         )
+        jobs.recover_interrupted()
+        stop_jobs = asyncio.Event()
+        jobs_task = asyncio.create_task(jobs.run(stop_jobs))
         scheduler_task: asyncio.Task | None = None
         if app_settings.enable_scheduler:
             scheduler_task = asyncio.create_task(_scheduler_loop(app_settings))
         try:
             yield
         finally:
+            stop_jobs.set()
             if scheduler_task is not None:
                 scheduler_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await scheduler_task
+            await jobs_task
 
     app = FastAPI(
         title="FishCompass API",
@@ -58,6 +69,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = app_settings
+    app.state.jobs = jobs
+    install_error_handlers(app)
 
     app.add_middleware(
         CORSMiddleware,
@@ -77,6 +90,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(collections.router)
     app.include_router(drafts.router)
     app.include_router(listings.router)
+    app.include_router(v1.router)
 
     dist_dir: Path = app_settings.frontend_dist_dir
     if dist_dir.is_dir():
