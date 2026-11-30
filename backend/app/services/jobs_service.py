@@ -130,7 +130,14 @@ class JobQueue:
     def _mark_failed(self, conn: sqlite3.Connection, job: Job, error: ApiError) -> None:
         on_failure = self.failure_handlers.get(job.kind)
         if on_failure is not None:
-            on_failure(conn, job, error)
+            conn.execute("SAVEPOINT job_failure_callback")
+            try:
+                on_failure(conn, job, error)
+            except Exception as exc:
+                conn.execute("ROLLBACK TO job_failure_callback")
+                logger.error("Job %s failure callback raised %s", job.id, type(exc).__name__)
+            finally:
+                conn.execute("RELEASE job_failure_callback")
         conn.execute(
             """
             UPDATE jobs SET status = 'failed', error_json = ?, finished_at = ?, payload_json = '{}'
@@ -174,6 +181,7 @@ class JobQueue:
                 logger.error("Job %s failed unexpectedly (%s)", job.id, type(exc).__name__)
                 error = ApiError(500, "job_failed", "任务执行失败")
             with get_connection(self.db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 self._mark_failed(conn, job, error)
         return True
 

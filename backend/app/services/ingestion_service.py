@@ -395,7 +395,11 @@ def capture_run_v1(row: sqlite3.Row) -> CaptureRunV1:
         covered_keywords=json_loads_list(row["covered_keywords_json"]),
         coverage_complete=complete,
         status=status,
-        observation_count=row["new_observations_count"],
+        observation_count=(
+            row["dataset_observation_count"]
+            if "dataset_observation_count" in row.keys()
+            else row["new_observations_count"]
+        ),
         started_at=response_timestamp(row["started_at"]),
         finished_at=response_timestamp(row["finished_at"]) if row["finished_at"] else None,
     )
@@ -405,7 +409,11 @@ def list_capture_runs_v1(db_path: Path, dataset: Dataset) -> list[CaptureRunV1]:
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT * FROM collection_runs WHERE is_demo = ?
+            SELECT cr.*, (
+                SELECT COUNT(*) FROM product_observations po
+                WHERE po.run_id = cr.id AND po.is_demo = cr.is_demo
+            ) AS dataset_observation_count
+            FROM collection_runs cr WHERE cr.is_demo = ?
             ORDER BY julianday(COALESCE(observed_at, started_at)) DESC, observed_at DESC, id DESC
             """,
             (int(dataset == "demo"),),
@@ -449,10 +457,12 @@ def list_observations_v1(
                 COALESCE(cr.observed_at, cr.started_at) AS batch_observed_at
             FROM product_observations po JOIN collection_runs cr ON cr.id = po.run_id
             WHERE ((? IS NOT NULL AND cr.id = ?) OR (? IS NULL AND cr.is_demo = ?))
+                AND po.is_demo = cr.is_demo
                 AND (? IS NULL OR po.item_id = ?)
-            ORDER BY julianday(COALESCE(cr.observed_at, cr.started_at)) DESC, cr.observed_at DESC, cr.id DESC,
-                julianday(po.observed_at) DESC, po.id DESC
             """,
             (run_id, run_id, run_id, int(dataset == "demo"), item_id, item_id),
         ).fetchall()
-    return [observation_v1(row) for row in rows]
+    observations = [observation_v1(row) for row in rows]
+    # Timestamps are normalized to UTC before sorting so offsets and microseconds
+    # are handled consistently for both legacy and v1 observations.
+    return sorted(observations, key=lambda row: (row.observed_at, int(row.id)), reverse=True)

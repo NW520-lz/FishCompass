@@ -166,3 +166,79 @@ def test_v1_startup_resumes_queued_import_and_marks_running_interrupted(test_set
             ("partial", 1),
             ("interrupted", 0),
         ]
+
+
+def test_v1_market_history_excludes_demo_flagged_rows_in_legacy_batches(client):
+    response = client.post(
+        "/api/samples/import-json-body",
+        json={
+            "source": "legacy_market",
+            "is_demo": False,
+            "items": [
+                {"item_id": "market", "title": "Market", "url": "https://example.test/market"},
+                {"item_id": "mixed", "title": "Demo", "url": "https://example.test/demo", "is_demo": True},
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    run_id = response.json()["run"]["id"]
+    market_run = client.get("/api/v1/capture-runs").json()["items"][0]
+    assert market_run["id"] == str(run_id)
+    history = client.get("/api/v1/observations", params={"run_id": run_id})
+    assert [row["item_id"] for row in history.json()["items"]] == ["market"]
+    market_item = client.get("/api/v1/observations", params={"item_id": "mixed"})
+    assert market_item.json()["items"] == []
+    assert market_run["observation_count"] == 1
+
+
+def test_v1_observation_history_sorts_by_effective_row_timestamp(client):
+    base = '{"item_id":"abc","title":"Example","listing_url":"https://example.test/abc"'
+    samples = [
+        ("2026-11-02T12:00:00Z", ',"observed_at":"2026-11-02T03:00:00-05:00"'),
+        ("2026-11-01T12:00:00Z", ',"observed_at":"2026-11-02T17:00:00.000002+08:00"'),
+        ("2026-11-01T13:00:00Z", ',"observed_at":"2026-11-02T17:00:00.000001+08:00"'),
+        ("2026-11-02T08:30:00Z", ""),
+    ]
+    run_ids = []
+    for batch_time, row_time in samples:
+        content = f"[{base}{row_time}}}]".encode()
+        job = await_job(client, submit_import(client, batch_time, content, extension="json"))
+        run_ids.append(job["result"]["run_id"])
+    history = client.get("/api/v1/observations", params={"item_id": "abc", "dataset": "demo"})
+    assert [row["run_id"] for row in history.json()["items"]] == [
+        run_ids[1], run_ids[2], run_ids[3], run_ids[0],
+    ]
+
+
+def test_v1_job_can_finish_when_failure_callback_raises(test_settings):
+    from app.api_errors import ApiError
+    from app.db import init_db
+
+    def fail(job):
+        raise ApiError(503, "fake_failure", "initial failure")
+
+    def broken_callback(conn, job, error):
+        conn.execute("UPDATE ai_settings SET model_name = 'callback partial write'")
+        raise RuntimeError("callback failure")
+
+    init_db(test_settings.db_path)
+    app = create_app(test_settings)
+    queue = app.state.jobs
+    queue.register("failure-test", fail, on_failure=broken_callback)
+    running = queue.enqueue("failure-test", {}, route="test")
+    queued = queue.enqueue("failure-test", {}, route="test")
+    assert queue._claim().id == running
+
+    with TestClient(app) as restarted:
+        assert restarted.get(f"/api/v1/jobs/{running}").json()["error"]["code"] == "interrupted"
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            job = restarted.get(f"/api/v1/jobs/{queued}").json()
+            if job["status"] == "failed":
+                assert job["error"]["code"] == "fake_failure"
+                break
+            sleep(0.02)
+        else:
+            raise AssertionError("job failed to reach a terminal state")
+        with get_connection(test_settings.db_path) as conn:
+            assert conn.execute("SELECT model_name FROM ai_settings").fetchone()[0] == test_settings.openai_model
