@@ -113,6 +113,8 @@ def _clean_directory_values(values: dict) -> dict:
     values["name"] = " ".join(normalize("NFKC", values["name"]).split())
     if not values["name"]:
         raise ApiError(422, "validation_error", "模型名称不能为空", {"name": "required"})
+    if len(values["name"]) > 120:
+        raise ApiError(422, "validation_error", "模型名称最多 120 个字符", {"name": "max_length"})
     for field in ("aliases", "keywords"):
         unique = {}
         for value in values[field]:

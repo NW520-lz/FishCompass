@@ -334,6 +334,11 @@ def test_v1_model_directory_validates_normalized_identity_and_monitoring(client)
     assert conflict.json()["error"]["code"] == "model_identity_conflict"
 
     model_path = f"{path}/{model['id']}"
+    expanded_name = "ﬃ" * 41
+    invalid = client.post(path, json={"name": expanded_name, "category": "llm"})
+    assert invalid.status_code == 422
+    assert "name" in invalid.json()["error"]["fields"]
+    assert client.patch(model_path, json={"name": expanded_name}).status_code == 422
     assert client.patch(model_path, json={"monitoring_enabled": True}).status_code == 422
     enabled = client.patch(model_path, json={
         "keywords": [" ＡＰＩ ", "api", "  "],
