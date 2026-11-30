@@ -254,9 +254,18 @@ def delete_model(db_path: Path, model_id: int) -> bool:
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute(
-            "SELECT 1 FROM run_model_observations WHERE model_id = ? LIMIT 1", (model_id,)
+            """
+            SELECT 1 FROM run_model_observations WHERE model_id = ?
+            UNION ALL
+            SELECT 1 FROM jobs
+            JOIN json_each(jobs.payload_json, '$.batch.model_snapshot') AS snapshot
+            WHERE jobs.kind = 'import' AND jobs.status IN ('queued', 'running')
+                AND json_extract(snapshot.value, '$.model_id') = ?
+            LIMIT 1
+            """,
+            (model_id, model_id),
         ).fetchone() is not None:
-            raise ValueError("此模型已被批次证据引用")
+            raise ValueError("此模型已被批次快照或证据引用")
         cur = conn.execute("DELETE FROM monitored_models WHERE id = ?", (model_id,))
         return cur.rowcount > 0
 

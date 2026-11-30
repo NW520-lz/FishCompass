@@ -362,6 +362,8 @@ def test_v1_import_uses_enqueue_directory_and_replay_preserves_batch(test_settin
     stamp = "2026-11-01T01:00:00Z"
     fields = {"covered_keywords": "OLD QUERY", "coverage_complete": "true"}
     queued = submit_import(client, stamp, data, key="freeze", **fields)
+    assert queued.status_code == 202, queued.text
+    assert client.delete(f"/api/models/{model['id']}").status_code == 409
     assert client.patch(f"/api/v1/models/{model['id']}", json={
         "name": "Beta", "keywords": ["new query"],
     }).status_code == 200
