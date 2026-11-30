@@ -1,13 +1,14 @@
 """HTTP contract tests for the v1 backend."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from time import monotonic, sleep
 
 import pytest
-from fastapi.testclient import TestClient
-
 from app.db import get_connection
 from app.main import create_app
+from fastapi.testclient import TestClient
 
 
 def await_job(client, response, expected="succeeded"):
@@ -346,10 +347,12 @@ def test_v1_evidence_uses_model_alias_and_keeps_batch_membership(client):
     assert [row["item_id"] for row in other] == ["two", "four"]
     assert client.get(f"/api/v1/opportunities/{suffix_only}/evidence", params=params).json()["items"] == []
 
+    mismatch = client.get(path, params={**params, "dataset": "market"})
+    assert mismatch.status_code == 404
+    assert mismatch.json()["error"]["code"] == "capture_run_not_found"
+
 
 def test_v1_model_migration_conflict_and_evidence_404s(test_settings):
-    import sqlite3
-    from contextlib import closing
 
     with closing(sqlite3.connect(str(test_settings.db_path))) as conn:
         conn.executescript(
@@ -438,6 +441,31 @@ def test_v1_model_directory_validates_normalized_identity_and_monitoring(client)
     assert client.get(path).json()["items"] == [enabled]
     legacy = client.get("/api/models").json()[0]
     assert legacy["is_integrated"] is True and legacy["category"] == "video"
+
+    offer_saved = client.put(
+        f"/api/models/{model['id']}",
+        json={
+            "name": enabled["name"],
+            "category": "video",
+            "aliases": enabled["aliases"],
+            "keywords": enabled["keywords"],
+            "is_integrated": True,
+            "supported_features": "图生视频 1080p",
+            "billing_unit": "按条",
+            "price_tiers": "体验 ¥9.9",
+            "usage_limits": "单日 20 条",
+            "delivery_method": "API Key",
+            "after_sales_policy": "首日包调通",
+            "category_permission_confirmed": True,
+            "resale_eligibility_confirmed": True,
+            "notes": "渠道稳定",
+        },
+    )
+    assert offer_saved.status_code == 200, offer_saved.text
+    after_offer = client.get(path).json()["items"][0]
+    assert after_offer["monitoring_enabled"] is True
+    assert after_offer["category"] == "video_generation"
+    assert after_offer["offer_complete"] is True
 
 
 def test_v1_import_uses_enqueue_directory_and_replay_preserves_batch(test_settings):

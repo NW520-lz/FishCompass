@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   Eye,
   History,
@@ -24,7 +26,9 @@ import type {
   ModelCategoryV1,
   ModelCreateV1,
   ModelPatchV1,
+  ModelPayload,
   ModelV1,
+  MonitoredModel,
   ObservationV1,
   V1Job,
 } from '@/types/api';
@@ -55,9 +59,7 @@ function setTab(tab: TabKey) {
   activeTab.value = tab;
   void router.replace({ path: '/models', query: { tab } });
   if (tab === 'models') {
-    void loadModelsDirectory()
-      .then(() => refreshEvidenceRuns(false))
-      .then(() => loadModelEvidence(false));
+    void refreshModelsTab();
   }
 }
 
@@ -83,7 +85,9 @@ function integrationLabel(status: IntegrationStatus): string {
 
 // --- Models State ---
 const models = ref<ModelV1[]>([]);
+const legacyModelsById = ref<Record<string, MonitoredModel>>({});
 const editingModelId = ref<string | null>(null);
+const offerSectionOpen = ref(false);
 const modelForm = reactive({
   name: '',
   category: 'llm' as ModelCategoryV1 | 'other',
@@ -91,7 +95,20 @@ const modelForm = reactive({
   keywordsText: '',
   monitoring_enabled: false,
   integration_status: 'not_connected' as IntegrationStatus,
+  supported_features: '',
+  billing_unit: '',
+  price_tiers: '',
+  usage_limits: '',
+  delivery_method: '',
+  after_sales_policy: '',
+  category_permission_confirmed: false,
+  resale_eligibility_confirmed: false,
+  notes: '',
 });
+
+const editingLegacyModel = computed(() =>
+  editingModelId.value ? legacyModelsById.value[editingModelId.value] ?? null : null
+);
 
 // --- Pinned Model Evidence State ---
 const evidenceDataset = ref<Dataset>('market');
@@ -122,15 +139,26 @@ function splitCommaTerms(raw: string): string[] {
 
 function resetModelForm() {
   editingModelId.value = null;
+  offerSectionOpen.value = false;
   modelForm.name = '';
   modelForm.category = 'llm';
   modelForm.aliasesText = '';
   modelForm.keywordsText = '';
   modelForm.monitoring_enabled = false;
   modelForm.integration_status = 'not_connected';
+  modelForm.supported_features = '';
+  modelForm.billing_unit = '';
+  modelForm.price_tiers = '';
+  modelForm.usage_limits = '';
+  modelForm.delivery_method = '';
+  modelForm.after_sales_policy = '';
+  modelForm.category_permission_confirmed = false;
+  modelForm.resale_eligibility_confirmed = false;
+  modelForm.notes = '';
 }
 
 function editModel(m: ModelV1) {
+  const legacy = legacyModelsById.value[m.id];
   editingModelId.value = m.id;
   modelForm.name = m.name;
   modelForm.category = m.category;
@@ -138,6 +166,26 @@ function editModel(m: ModelV1) {
   modelForm.keywordsText = m.keywords.join(', ');
   modelForm.monitoring_enabled = m.monitoring_enabled;
   modelForm.integration_status = m.integration_status;
+  modelForm.supported_features = legacy?.supported_features ?? '';
+  modelForm.billing_unit = legacy?.billing_unit ?? '';
+  modelForm.price_tiers = legacy?.price_tiers ?? '';
+  modelForm.usage_limits = legacy?.usage_limits ?? '';
+  modelForm.delivery_method = legacy?.delivery_method ?? '';
+  modelForm.after_sales_policy = legacy?.after_sales_policy ?? '';
+  modelForm.category_permission_confirmed = legacy?.category_permission_confirmed ?? false;
+  modelForm.resale_eligibility_confirmed = legacy?.resale_eligibility_confirmed ?? false;
+  modelForm.notes = legacy?.notes ?? '';
+  offerSectionOpen.value = Boolean(
+    modelForm.supported_features ||
+      modelForm.billing_unit ||
+      modelForm.price_tiers ||
+      modelForm.usage_limits ||
+      modelForm.delivery_method ||
+      modelForm.after_sales_policy ||
+      modelForm.category_permission_confirmed ||
+      modelForm.resale_eligibility_confirmed ||
+      modelForm.notes
+  );
   void selectEvidenceModel(m.id);
 }
 
@@ -201,21 +249,30 @@ async function loadModelEvidence(append = false) {
 
 async function selectEvidenceModel(modelId: string) {
   selectedEvidenceModelId.value = modelId;
-  await refreshEvidenceRuns(false);
-  await loadModelEvidence(false);
+  try {
+    await refreshEvidenceRuns(false);
+    await loadModelEvidence(false);
+  } catch (err) {
+    evidenceError.value = formatApiError(err, '加载模型固定证据失败');
+  }
 }
 
 async function switchEvidenceDataset(dataset: Dataset) {
   if (evidenceDataset.value === dataset) return;
   evidenceDataset.value = dataset;
   selectedEvidenceRunId.value = '';
-  await refreshEvidenceRuns(false);
-  await loadModelEvidence(false);
+  try {
+    await refreshEvidenceRuns(false);
+    await loadModelEvidence(false);
+  } catch (err) {
+    evidenceError.value = formatApiError(err, '切换证据分区失败');
+  }
 }
 
 async function loadModelsDirectory() {
-  const res = await api.getModelsV1();
-  models.value = res.items;
+  const [v1Res, legacyList] = await Promise.all([api.getModelsV1(), api.getModels()]);
+  models.value = v1Res.items;
+  legacyModelsById.value = Object.fromEntries(legacyList.map((item) => [String(item.id), item]));
   if (
     selectedEvidenceModelId.value &&
     !models.value.some((m) => m.id === selectedEvidenceModelId.value)
@@ -227,11 +284,22 @@ async function loadModelsDirectory() {
   }
 }
 
+async function refreshModelsTab() {
+  try {
+    await loadModelsDirectory();
+    await refreshEvidenceRuns(false);
+    await loadModelEvidence(false);
+  } catch (err) {
+    push(formatApiError(err, '加载模型目录失败'), 'error');
+  }
+}
+
 async function saveModel() {
   const name = modelForm.name.trim();
   const aliases = splitCommaTerms(modelForm.aliasesText);
   const keywords = splitCommaTerms(modelForm.keywordsText);
   try {
+    const isEditing = Boolean(editingModelId.value);
     let saved: ModelV1;
     if (editingModelId.value) {
       const patch: ModelPatchV1 = {
@@ -245,7 +313,6 @@ async function saveModel() {
         patch.category = modelForm.category;
       }
       saved = await api.patchModelV1(editingModelId.value, patch);
-      push('模型配置已更新', 'success');
     } else {
       const createPayload: ModelCreateV1 = {
         name,
@@ -256,8 +323,29 @@ async function saveModel() {
         integration_status: modelForm.integration_status,
       };
       saved = await api.createModelV1(createPayload);
-      push('已新增监控模型', 'success');
+      editingModelId.value = saved.id;
     }
+
+    const legacyCategory: ModelPayload['category'] =
+      saved.category === 'video_generation' ? 'video' : saved.category;
+    await api.updateModel(Number(saved.id), {
+      name: saved.name,
+      category: legacyCategory,
+      aliases: saved.aliases,
+      keywords: saved.keywords,
+      is_integrated: saved.integration_status === 'connected',
+      supported_features: modelForm.supported_features,
+      billing_unit: modelForm.billing_unit,
+      price_tiers: modelForm.price_tiers,
+      usage_limits: modelForm.usage_limits,
+      delivery_method: modelForm.delivery_method,
+      after_sales_policy: modelForm.after_sales_policy,
+      category_permission_confirmed: modelForm.category_permission_confirmed,
+      resale_eligibility_confirmed: modelForm.resale_eligibility_confirmed,
+      notes: modelForm.notes,
+    });
+
+    push(isEditing ? '模型配置已更新' : '已新增监控模型', 'success');
     resetModelForm();
     await loadModelsDirectory();
     await selectEvidenceModel(saved.id);
@@ -569,17 +657,21 @@ async function toggleSampleHistory(obs: ObservationV1) {
 }
 
 onMounted(async () => {
-  await loadModelsDirectory();
-  const marketRuns = await api.getCaptureRunsV1('market');
-  if (!marketRuns.items.length) {
-    const demoRuns = await api.getCaptureRunsV1('demo');
-    if (demoRuns.items.length) {
-      activeDataset.value = 'demo';
-      evidenceDataset.value = 'demo';
+  try {
+    await loadModelsDirectory();
+    const marketRuns = await api.getCaptureRunsV1('market');
+    if (!marketRuns.items.length) {
+      const demoRuns = await api.getCaptureRunsV1('demo');
+      if (demoRuns.items.length) {
+        activeDataset.value = 'demo';
+        evidenceDataset.value = 'demo';
+      }
     }
+    await Promise.all([loadCollectionTab(), loadProductsTab(), refreshEvidenceRuns(false)]);
+    await loadModelEvidence(false);
+  } catch (err) {
+    push(formatApiError(err, '加载模型与采集数据失败'), 'error');
   }
-  await Promise.all([loadCollectionTab(), loadProductsTab(), refreshEvidenceRuns(false)]);
-  await loadModelEvidence(false);
 });
 </script>
 
@@ -779,6 +871,72 @@ onMounted(async () => {
             </div>
           </div>
 
+          <div class="panel-subtle panel-body stack-sm">
+            <button
+              type="button"
+              class="collapse-toggle"
+              :aria-expanded="offerSectionOpen"
+              @click="offerSectionOpen = !offerSectionOpen"
+            >
+              <span class="row-wrap" style="gap: 6px">
+                <ChevronDown v-if="offerSectionOpen" :size="15" />
+                <ChevronRight v-else :size="15" />
+                <strong style="font-size: 13px">交付方案与合规确认（草稿前置条件）</strong>
+              </span>
+              <span v-if="editingLegacyModel" class="badge" :class="editingLegacyModel.readiness.ready ? 'badge-success' : 'badge-warning'">
+                {{ editingLegacyModel.readiness.ready ? '已就绪' : `待补 ${editingLegacyModel.readiness.missing_items.length} 项` }}
+              </span>
+              <span v-else class="muted-text">{{ offerSectionOpen ? '收起' : '展开填写（可选）' }}</span>
+            </button>
+
+            <div v-show="offerSectionOpen" class="stack-sm">
+              <div>
+                <label class="field-label">支持功能</label>
+                <input
+                  v-model="modelForm.supported_features"
+                  class="input"
+                  placeholder="支持客户端、协议或分辨率范围"
+                />
+              </div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label">计费单位</label>
+                  <input v-model="modelForm.billing_unit" class="input" placeholder="如：按百万 Token / 按条数" />
+                </div>
+                <div>
+                  <label class="field-label">售价档位</label>
+                  <input v-model="modelForm.price_tiers" class="input" placeholder="如：体验 ¥9.9；主力 ¥39" />
+                </div>
+              </div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label">使用限制</label>
+                  <input v-model="modelForm.usage_limits" class="input" placeholder="如：并发 5 QPS，禁止压测" />
+                </div>
+                <div>
+                  <label class="field-label">交付方式</label>
+                  <input v-model="modelForm.delivery_method" class="input" placeholder="如：10分钟内发 API Key + 教程" />
+                </div>
+              </div>
+              <div>
+                <label class="field-label">售后规则</label>
+                <input v-model="modelForm.after_sales_policy" class="input" placeholder="如：首日包调通，未用额度可按比例退" />
+              </div>
+              <label class="check-row">
+                <input v-model="modelForm.category_permission_confirmed" type="checkbox" />
+                <span>已核实闲鱼对应类目发布权限</span>
+              </label>
+              <label class="check-row">
+                <input v-model="modelForm.resale_eligibility_confirmed" type="checkbox" />
+                <span>已核实上游接口/服务转售与销售资格</span>
+              </label>
+              <div>
+                <label class="field-label">备注</label>
+                <input v-model="modelForm.notes" class="input" placeholder="运营备注" />
+              </div>
+            </div>
+          </div>
+
           <button type="submit" class="btn btn-primary">
             <Save :size="14" />
             {{ editingModelId ? '保存模型修改' : '创建监控模型' }}
@@ -876,7 +1034,10 @@ onMounted(async () => {
           <p class="muted-text" style="margin: 0">正在读取固定批次证据样本...</p>
         </div>
         <div v-else-if="!evidenceItems.length" class="panel-body">
-          <p class="muted-text" style="margin: 0">
+          <p v-if="!hasSucceededEvidenceRun && !selectedEvidenceRunId" class="muted-text" style="margin: 0">
+            当前数据分区尚未产生完整成功的采集或导入批次；可先导入覆盖完整监控词的样本，或在上方下拉框手动选择部分样本批次查看证据。
+          </p>
+          <p v-else class="muted-text" style="margin: 0">
             当前选定批次下，没有商品标题命中「{{ selectedEvidenceModel.name }}」的名称或别名（仅命中搜索词的商品不会串入该模型）。
           </p>
         </div>
@@ -1397,6 +1558,20 @@ onMounted(async () => {
   gap: 8px;
   font-size: 13px;
   cursor: pointer;
+}
+
+.collapse-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
 }
 
 .muted-text {
