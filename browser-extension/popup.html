@@ -21,6 +21,18 @@
           <h2>同行机会</h2>
           <button id="market-refresh" class="btn btn-ghost btn-xs" type="button">刷新榜单</button>
         </div>
+        <details class="sub-details" id="keyword-finder">
+          <summary>找关键词与同行行话</summary>
+          <form id="keyword-form" class="market-settings-body">
+            <label class="field">
+              <span>你想卖什么服务</span>
+              <textarea id="keyword-need" rows="2" maxlength="300" placeholder="例如：我能提供 Seedance 2.0 视频按次生成"></textarea>
+            </label>
+            <button class="btn btn-primary btn-compact" type="submit">推荐关键词</button>
+            <p id="keyword-status" class="inline-note" role="status" aria-live="polite"></p>
+            <ul id="keyword-results" class="market-board"></ul>
+          </form>
+        </details>
         <div class="market-controls">
           <select id="market-source" aria-label="采集来源">
             <option value="">全部来源</option>

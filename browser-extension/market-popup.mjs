@@ -3,6 +3,7 @@ import {
   marketPageUrl, parseKeywords, parseMarketPage, sampleItems,
 } from './market.mjs';
 import { createWorkbenchClient, DEFAULT_API_BASE } from './workbench.mjs';
+import { enableKeywordFinder } from './keyword-popup.mjs';
 
 const find = (id) => document.getElementById(id);
 const keywords = find('market-keywords');
@@ -74,6 +75,23 @@ async function storeConfig(next) {
   renderSellers();
   await callWorker({ type: 'market-settings-changed' });
 }
+
+async function addMonitorKeyword(word) {
+  const next = parseKeywords([...config.keywords, word].join('\n'));
+  const edited = parseKeywords(`${keywords.value}\n${word}`);
+  await storeConfig({ ...config, keywords: next });
+  keywords.value = edited.join('\n');
+}
+
+enableKeywordFinder({
+  client,
+  searchSeed() {
+    const page = parseMarketPage(activePage?.url);
+    return page?.kind === 'search' ? page.key : '';
+  },
+  monitorKeywords: () => config.keywords,
+  addKeyword: addMonitorKeyword,
+});
 
 function renderSellers() {
   sellerList.replaceChildren(...config.sellers.map((key) => {

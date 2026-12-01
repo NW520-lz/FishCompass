@@ -369,6 +369,13 @@ export function createWorkbenchClient(apiBase = DEFAULT_API_BASE, fetchImpl = gl
       if (offset) query.set('offset', offset);
       return requestJson(`/api/v1/browser-market/opportunities?${query}`, { signal: AbortSignal.timeout(12_000) });
     },
+    keywordSuggestions(need, seed) {
+      return requestJson('/api/v1/browser-market/keyword-suggestions', {
+        method: 'POST',
+        body: JSON.stringify({ need, seed }),
+        signal: AbortSignal.timeout(12_000),
+      });
+    },
     getModelOffer(modelId) {
       return requestJson(`/api/v1/models/${encodeURIComponent(modelId)}/offer`);
     },
