@@ -113,3 +113,11 @@ SQLite 由后端模块直接使用。HTTP 路由负责接收输入和返回结�
 - 使用两个不同的上架日期验证七天对齐，覆盖重复提交、缺失日、零咨询和跨时区取日。
 
 完整设计可用离线数据和固定 AI 响应实现。真实自动采集仍需确认数据使用权限、来源及字段覆盖，再用大模型和视频生成关键词连续验收两次日采集。
+
+## 5. 授权数据源接入
+
+在本机配置 `FISHCOMPASS_AUTHORIZED_FEED_URL` 和 `FISHCOMPASS_AUTHORIZED_FEED_TOKEN`。两项有效时，`GET /capture-sources` 会列出 `authorized-feed`，可以手动触发，也可用于每日计划。
+
+数据源须支持 HTTPS POST。请求 JSON 为 `{"keywords":["模型词"]}`，认证使用 Bearer token。成功响应包含 `observed_at`、`covered_keywords`、`failed_keywords` 和 `observations`。观察记录使用第 2 节的商品字段。缺失计数保留为 `null`，实际零值用 `0`。部分覆盖与采集失败仍保留上一完整榜单。
+
+真实验收需要确认来源允许定时采集并用于商业选品。配置后用同一计划监控一个大模型词和一个视频模型词，连续完成两次日采集，再核对原链接、标价与可见指标。验收记录保存批次、覆盖和抽查结论，访问凭据留在本机配置。
