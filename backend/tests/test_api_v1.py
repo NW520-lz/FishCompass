@@ -608,6 +608,81 @@ def test_v1_ranking_retains_newest_complete_evidence_after_backfills_and_failed_
     assert [item["want_count"] for item in evidence["items"]] == [3, 3, 3]
 
 
+def test_v1_ranking_tiebreakers_reason_precedence_and_replay_counts(client):
+    models = {}
+    for name, status in (
+        ("Alpha", "connected"),
+        ("Beta", "not_connected"),
+        ("Zeta", "not_connected"),
+        ("aardvark", "connected"),
+        ("TwoValid", "not_connected"),
+        ("Seedance", "not_connected"),
+    ):
+        response = client.post("/api/v1/models", json={
+            "name": name,
+            "category": "llm",
+            "keywords": [name],
+            "monitoring_enabled": True,
+            "integration_status": status,
+        })
+        assert response.status_code == 201, response.text
+        models[name] = response.json()["id"]
+
+    rows = [
+        ("Alpha", "s1", 4, ""), ("Alpha", "s2", 3, ""), ("Alpha", "s2", 3, ""),
+        ("Beta", "s3", 5, ""), ("Beta", "s4", 5, ""), ("Beta", "s4", 5, ""),
+        ("Zeta", "s5", 2, ""), ("Zeta", "s6", 2, ""), ("Zeta", "s6", 2, ""),
+        ("aardvark", "s7", 2, ""), ("aardvark", "s8", 2, ""), ("aardvark", "s8", 2, ""),
+        ("TwoValid", "s9", 1, 0), ("TwoValid", "s10", 1, ""), ("TwoValid", "s11", "", ""),
+    ]
+    csv = "item_id,title,listing_url,seller_id,want_count,price_fen\n"
+    for index, (model, seller, wants, price) in enumerate(rows, start=1):
+        csv += f"m-{index},{model},https://www.goofish.com/item?id=m-{index},{seller},{wants},{price}\n"
+
+    all_keywords = '["Alpha","Beta","Zeta","aardvark","TwoValid","Seedance"]'
+    complete_job = await_job(client, submit_import(
+        client, "2026-11-10T01:00:00Z", csv.encode(),
+        dataset="market", covered_keywords=all_keywords, coverage_complete="true",
+    ))
+    pinned_run_id = complete_job["result"]["run_id"]
+
+    board = client.get("/api/v1/opportunities", params={"dataset": "market"}).json()
+    assert board["data_status"] == "current"
+    assert [entry["name"] for entry in board["ranked"]] == ["Beta", "Alpha", "aardvark", "Zeta"]
+    watching = {entry["name"]: entry for entry in board["watching"]}
+    assert watching["TwoValid"]["sample_item_count"] == 3
+    assert watching["TwoValid"]["valid_sample_count"] == 2
+    assert watching["TwoValid"]["seller_count"] == 3
+    assert watching["TwoValid"]["want_total"] == 2
+    assert watching["TwoValid"]["price_range_fen"] == [0, 0]
+    assert watching["TwoValid"]["reason_codes"] == ["insufficient_samples"]
+
+    # Missing an enabled keyword makes coverage partial even when coverage_complete=true.
+    partial_csv = b"item_id,title,listing_url,seller_id,want_count\np-1,TwoValid,https://www.goofish.com/item?id=p-1,s9,99\n"
+    partial_job = await_job(client, submit_import(
+        client, "2026-11-11T01:00:00Z", partial_csv,
+        dataset="market", covered_keywords='["TwoValid"]', coverage_complete="true",
+    ))
+    stale_board = client.get("/api/v1/opportunities", params={"dataset": "market"}).json()
+    assert stale_board["run"]["id"] == pinned_run_id
+    assert stale_board["latest_attempt"]["id"] == partial_job["result"]["run_id"]
+    assert stale_board["latest_attempt"]["status"] == "partial"
+    assert stale_board["data_status"] == "stale"
+    pinned_evidence = client.get(
+        f"/api/v1/opportunities/{models['Alpha']}/evidence",
+        params={"run_id": pinned_run_id, "dataset": "market"},
+    ).json()
+    assert len(pinned_evidence["items"]) == 3
+
+    # Replaying an offline capture with matched items preserves observation_count on latest_attempt.
+    await_job(client, client.post("/api/v1/capture-runs", json={"source_id": "offline-day1"}))
+    await_job(client, client.post("/api/v1/capture-runs", json={"source_id": "offline-day1"}))
+    demo_board = client.get("/api/v1/opportunities", params={"dataset": "demo"}).json()
+    assert demo_board["run"]["id"] == demo_board["latest_attempt"]["id"]
+    assert demo_board["run"]["observation_count"] == 4
+    assert demo_board["latest_attempt"]["observation_count"] == 4
+
+
 def test_v1_manual_capture_and_schedule_share_source(client, monkeypatch):
     def reject_network(*args, **kwargs):
         pytest.fail("offline capture opened a network connection")
@@ -631,19 +706,26 @@ def test_v1_manual_capture_and_schedule_share_source(client, monkeypatch):
 
 
 def test_v1_capture_scheduler_reuses_active_job_and_keeps_last_complete(test_settings, monkeypatch):
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
     from functools import partial
 
     from app.adapters.collector_base import CaptureResult
-    from app.adapters.offline_adapter import OfflineCollectorError, OfflineFixtureCollectorAdapter
-    from app.services.capture_service import enqueue_capture, prepare_capture, record_capture_failure
+    from app.adapters.offline_adapter import (
+        OfflineCollectorError,
+        OfflineFixtureCollectorAdapter,
+    )
+    from app.services.capture_service import (
+        enqueue_capture,
+        prepare_capture,
+        record_capture_failure,
+    )
     from app.services.jobs_service import JobQueue
     from app.services.matching_service import delete_model
     from app.services.ranking_service import compute_opportunity_board_v1
     from app.services.scheduler_service import run_capture_scheduler_tick
 
     source = "offline-day1"
-    day_one = datetime(2026, 11, 3, 1, tzinfo=timezone.utc)
+    day_one = datetime(2026, 11, 3, 1, tzinfo=UTC)
     scheduled = {
         "enabled": True, "source_id": source, "timezone": "Asia/Shanghai", "local_time": "09:00",
     }
@@ -731,7 +813,10 @@ def test_v1_capture_scheduler_reuses_active_job_and_keeps_last_complete(test_set
 def test_v1_offline_capture_replay_keeps_observation_time(client, test_settings, monkeypatch):
     from datetime import datetime
 
-    from app.adapters.offline_adapter import OfflineCollectorError, OfflineFixtureCollectorAdapter
+    from app.adapters.offline_adapter import (
+        OfflineCollectorError,
+        OfflineFixtureCollectorAdapter,
+    )
     from app.services.ranking_service import compute_opportunity_board_v1
     from app.services.scheduler_service import get_capture_schedule
 

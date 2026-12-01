@@ -508,7 +508,7 @@ def _capture_run_rows(conn: sqlite3.Connection, dataset: Dataset) -> list[sqlite
         """
         SELECT cr.*, (
             SELECT COUNT(*) FROM product_observations po
-            WHERE po.run_id = cr.id AND po.is_demo = cr.is_demo
+            WHERE po.run_id = COALESCE(cr.replayed_run_id, cr.id) AND po.is_demo = cr.is_demo
         ) AS dataset_observation_count
         FROM collection_runs cr WHERE cr.is_demo = ?
         """,
