@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>FishCompass 闲鱼运营采集</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main class="popup">
+      <header class="popup-header">
+        <img class="brand-icon" src="icons/icon32.png" alt="" width="24" height="24">
+        <div class="header-text">
+          <h1>闲鱼运营采集</h1>
+          <p class="subtitle">发现同行在售商品，跟踪公开热度</p>
+        </div>
+      </header>
+
+      <section class="panel market-panel" aria-label="同行选品">
+        <div class="market-heading">
+          <h2>同行机会</h2>
+          <button id="market-refresh" class="btn btn-ghost btn-xs" type="button">刷新榜单</button>
+        </div>
+        <div class="market-controls">
+          <select id="market-source" aria-label="采集来源">
+            <option value="">全部来源</option>
+          </select>
+          <select id="market-sort" aria-label="机会榜排序">
+            <option value="trending">涨势优先</option>
+            <option value="popular">累计想要</option>
+            <option value="new">最近发现</option>
+          </select>
+        </div>
+        <p id="market-board-status" class="inline-note" role="status" aria-live="polite"></p>
+        <ol id="market-board" class="market-board"></ol>
+        <details class="sub-details" id="market-settings">
+          <summary>自动采集设置</summary>
+          <div class="market-settings-body">
+            <label class="field">
+              <span>监控关键词（最多 6 个，用换行或逗号分隔）</span>
+              <textarea id="market-keywords" rows="3" placeholder="Seedance&#10;大模型 API"></textarea>
+            </label>
+            <label class="market-toggle">
+              <input id="market-enabled" type="checkbox">
+              <span>Edge 打开时，每 6 小时扫描，并读取当前闲鱼列表页</span>
+            </label>
+            <div class="market-controls">
+              <button id="market-save" class="btn btn-secondary btn-compact" type="button">保存设置</button>
+              <button id="market-scan" class="btn btn-primary btn-compact" type="button">立即扫描</button>
+            </div>
+            <label class="field">
+              <span>关注同行（最多 4 个）</span>
+              <input id="market-seller" type="url" placeholder="粘贴闲鱼卖家主页链接">
+            </label>
+            <button id="market-follow" class="btn btn-secondary btn-compact" type="button">关注同行</button>
+            <ul id="market-sellers" class="market-sellers"></ul>
+          </div>
+        </details>
+        <button id="market-current" class="btn btn-secondary btn-compact" type="button" hidden>采集当前列表并抽样详情</button>
+        <p id="market-scan-status" class="inline-note" role="status" aria-live="polite"></p>
+      </section>
+
+      <button id="read-page" class="btn btn-secondary" type="button">读取当前页面</button>
+
+      <p id="status" class="status-banner" role="status" aria-live="polite" data-tone="info">
+        打开商品详情或“我的发布”可同步测款数据。
+      </p>
+
+      <!-- Stage 1: Single item detail mode -->
+      <section id="detail-section" class="panel" aria-label="商品详情采集结果" hidden>
+        <div class="detail-head">
+          <h2 id="detail-title" class="item-title">—</h2>
+          <span id="detail-trial-badge" class="badge" hidden></span>
+        </div>
+
+        <dl class="meta-grid">
+          <dt>商品编号</dt>
+          <dd id="detail-item-id" class="mono">—</dd>
+          <dt>可见价格</dt>
+          <dd id="detail-price">未识别</dd>
+          <dt>工作台登记</dt>
+          <dd id="detail-publication">尚未匹配</dd>
+          <dt>识别依据</dt>
+          <dd id="detail-evidence" class="evidence-text">—</dd>
+        </dl>
+
+        <div id="detail-fallback-warn" class="alert alert-amber" role="alert" hidden>
+          未定位到主商品信息区，已降级为页面全文识别，请仔细核对下方指标数值。
+        </div>
+
+        <div id="detail-matched-panel" hidden>
+          <div id="detail-baseline" class="baseline-strip"></div>
+
+          <div class="metric-form">
+            <label class="metric-row" for="input-views">
+              <span>浏览量</span>
+              <input
+                id="input-views"
+                type="number"
+                min="0"
+                step="1"
+                inputmode="numeric"
+                placeholder="未识别 / 留空保留原值"
+              >
+            </label>
+            <label class="metric-row" for="input-wants">
+              <span>想要数</span>
+              <input
+                id="input-wants"
+                type="number"
+                min="0"
+                step="1"
+                inputmode="numeric"
+                placeholder="未识别 / 留空保留原值"
+              >
+            </label>
+            <label class="metric-row" for="input-inquiries">
+              <span>今日新增有效咨询</span>
+              <input
+                id="input-inquiries"
+                type="number"
+                min="0"
+                step="1"
+                inputmode="numeric"
+                placeholder="未识别 / 留空保留原值"
+              >
+            </label>
+          </div>
+
+          <div id="detail-regression" class="alert alert-amber" role="alert" hidden></div>
+
+          <button id="sync-detail" class="btn btn-primary" type="button" disabled>
+            确认并同步本日指标
+          </button>
+        </div>
+
+        <div id="detail-unregistered-panel" class="unregistered-box" hidden>
+          <p class="unregistered-hint">该商品尚未在工作台登记，登记绑定草稿版本后即可同步每日指标。</p>
+          <button id="open-workbench-detail" class="btn btn-secondary" type="button">
+            打开工作台登记
+          </button>
+
+          <details id="quick-register-details" class="sub-details">
+            <summary>直接在此登记商品</summary>
+            <div class="register-form">
+              <label class="field">
+                <span>模型</span>
+                <select id="register-model">
+                  <option value="">加载模型列表中…</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>草稿版本</span>
+                <select id="register-draft" disabled>
+                  <option value="">请先选择模型</option>
+                </select>
+              </label>
+              <button id="quick-register-submit" class="btn btn-primary btn-compact" type="button" disabled>
+                登记并继续同步
+              </button>
+              <p id="quick-register-status" class="inline-note" hidden></p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- Stage 2: "我的发布" batch list mode -->
+      <section id="batch-section" class="panel" aria-label="我的发布批量同步" hidden>
+        <div id="batch-summary" class="batch-summary"></div>
+
+        <div id="batch-toolbar" class="batch-toolbar" hidden>
+          <div class="toolbar-actions">
+            <button id="batch-select-all" class="btn btn-ghost btn-xs" type="button">全选可同步项</button>
+            <button id="batch-clear-all" class="btn btn-ghost btn-xs" type="button">取消全选</button>
+          </div>
+          <span id="batch-selected-hint" class="toolbar-hint"></span>
+        </div>
+
+        <div id="batch-list" class="batch-list"></div>
+
+        <p id="batch-empty-matched" class="empty-note" hidden>
+          当前列表页暂未匹配到已登记商品。请先在工作台绑定商品，或查看下方未登记列表。
+        </p>
+
+        <button id="sync-batch" class="btn btn-primary" type="button" disabled hidden>
+          确认并批量同步已选 (0)
+        </button>
+
+        <details id="batch-unmatched-details" class="sub-details" hidden>
+          <summary id="batch-unmatched-summary">未登记商品 (0)</summary>
+          <ul id="batch-unmatched-list" class="unmatched-list"></ul>
+          <button id="open-workbench-batch" class="btn btn-secondary btn-compact" type="button">
+            打开工作台登记
+          </button>
+        </details>
+      </section>
+
+      <!-- Local API base settings -->
+      <details id="settings-details" class="settings-details">
+        <summary>本机工作台地址设置</summary>
+        <div class="settings-body">
+          <label class="field" for="api-base-input">
+            <span>FishCompass 本机地址（仅支持 127.0.0.1 / localhost）</span>
+          </label>
+          <div class="settings-row">
+            <input
+              id="api-base-input"
+              type="url"
+              placeholder="http://127.0.0.1:8000"
+              spellcheck="false"
+            >
+            <button id="save-api-base" class="btn btn-secondary btn-inline" type="button">保存</button>
+          </div>
+          <p id="settings-status" class="inline-note" hidden></p>
+        </div>
+      </details>
+
+      <footer class="privacy">
+        不会读取聊天、订单、买家身份、Cookie 或密码；数据仅写入本机工作台。
+      </footer>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
