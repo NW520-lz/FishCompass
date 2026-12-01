@@ -6,7 +6,7 @@ import base64
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, File, Form, Header, Query, Request, UploadFile
 
@@ -16,7 +16,16 @@ from app.routers.drafts import v1_router as draft_router
 from app.routers.models import v1_router as model_router
 from app.routers.opportunities import v1_router as evidence_router
 from app.schemas import CaptureRunV1, Dataset, ObservationV1
-from app.services.ingestion_service import BatchMetadata, list_capture_runs_v1, list_observations_v1
+from app.services.browser_market_service import (
+    BrowserSample,
+    browser_market_board,
+    save_browser_sample,
+)
+from app.services.ingestion_service import (
+    BatchMetadata,
+    list_capture_runs_v1,
+    list_observations_v1,
+)
 from app.services.jobs_service import request_fingerprint
 from app.services.matching_service import enabled_search_terms, snapshot_model_directory
 from app.services.normalization import normalize_term
@@ -26,6 +35,21 @@ router.include_router(model_router)
 router.include_router(evidence_router)
 router.include_router(draft_router)
 MAX_IMPORT_BYTES = 16 * 1024 * 1024
+
+
+@router.post("/browser-market/samples")
+def submit_browser_sample(request: Request, payload: BrowserSample) -> dict:
+    return save_browser_sample(request.app.state.settings.db_path, payload)
+
+
+@router.get("/browser-market/opportunities")
+def read_browser_market(
+    request: Request,
+    source: Annotated[str | None, Query(max_length=160)] = None,
+    sort: Literal["trending", "popular", "new"] = "trending",
+    limit: Annotated[int, Query(ge=1, le=100)] = 30,
+) -> dict:
+    return browser_market_board(request.app.state.settings.db_path, source=source, sort=sort, limit=limit)
 
 
 def _coverage_keywords(values: list[str] | None) -> list[str]:

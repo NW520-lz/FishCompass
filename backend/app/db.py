@@ -301,6 +301,10 @@ def init_db(db_path: Path, default_ai_base_url: str = "", default_ai_key: str = 
             "failed_keywords_json": "TEXT NOT NULL DEFAULT '[]'",
             "replayed_run_id": "INTEGER REFERENCES collection_runs(id)",
         })
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_collection_runs_trigger_observed
+               ON collection_runs (trigger_type, observed_at DESC)"""
+        )
         ensure_columns(conn, "monitored_models", {
             "monitoring_enabled": "INTEGER NOT NULL DEFAULT 0",
         })

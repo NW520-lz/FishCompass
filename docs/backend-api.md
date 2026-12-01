@@ -121,3 +121,16 @@ SQLite 由后端模块直接使用。HTTP 路由负责接收输入和返回结�
 数据源须支持 HTTPS POST。请求 JSON 为 `{"keywords":["模型词"]}`，认证使用 Bearer token。成功响应包含 `observed_at`、`covered_keywords`、`failed_keywords` 和 `observations`。观察记录使用第 2 节的商品字段。缺失计数保留为 `null`，实际零值用 `0`。部分覆盖与采集失败仍保留上一完整榜单。
 
 真实验收需要确认来源允许定时采集并用于商业选品。配置后用同一计划监控一个大模型词和一个视频模型词，连续完成两次日采集，再核对原链接、标价与可见指标。验收记录保存批次、覆盖和抽查结论，访问凭据留在本机配置。
+
+## Edge 同行选品
+
+| 接口 | 请求与响应 |
+| --- | --- |
+| `POST /api/v1/browser-market/samples` | 提交 `page_url`、含时区的 `observed_at`、1 至 50 条 `items`。每条含 `item_id`、`title`，可选公开 `seller_id`、`price_fen`、`want_count`、`view_count`。响应包含 `run_id`、`item_count`、`duplicate`。 |
+| `GET /api/v1/browser-market/opportunities` | 接受 `source`、`sort=trending\|popular\|new`、`limit`。返回 `items`、可筛选的 `sources` 和当前 `sort`。 |
+
+采样页支持闲鱼 HTTPS 的 `/search?q=关键词` 和 `/personal?userId=卖家标识`、`/seller?userId=卖家标识`。来源标识格式为 `browser-search:<标准化关键词>` 或 `browser-seller:<卖家标识>`。每个来源使用近七天最新批次的商品作为候选，跨来源按商品 ID 去重。同一批次重复提交时复用原始批次。工作台已登记的商品排除。
+
+榜单字段含 `item_id`、`title`、`listing_url`、`seller_id`、`price_fen`、`view_count`、`want_count`、`observed_at`、`want_observed_at`、`want_delta_24h`、`first_seen_at`、`scope`、`evidence_run_id`、`models`。缺失计数保持 `null`，实际 `0` 照常保存。`want_delta_24h` 比较至少间隔一小时、跨度不超过 24 小时的观测。最近一条热度超过 24 小时、缺少基线或计数回退时，增量保持 `null`。
+
+浏览器快照保存在采集历史，按采样当时的模型目录冻结证据归属。草稿仍走 `POST /api/v1/models/{id}/drafts`，附上批次的 `evidence_run_id`。浏览器列表仅代表相应页面的样本，模型机会榜仍根据完整覆盖批次计算。

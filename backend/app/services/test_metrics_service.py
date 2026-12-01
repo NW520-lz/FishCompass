@@ -325,6 +325,14 @@ def _xianyu_item_id(url: str) -> str | None:
     return value.lstrip("0") or None
 
 
+def publication_item_ids(conn: sqlite3.Connection) -> set[str]:
+    return {
+        item_id
+        for row in conn.execute("SELECT item_id, xianyu_url FROM published_listings")
+        if (item_id := row["item_id"] or _xianyu_item_id(row["xianyu_url"])) is not None
+    }
+
+
 def _publication_date(row: sqlite3.Row) -> date:
     if row["publication_timezone"] is None:
         return date.fromisoformat(row["published_at"])

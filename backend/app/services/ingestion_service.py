@@ -22,7 +22,13 @@ from app.schemas import (
     ProductSummaryOut,
 )
 from app.services.matching_service import compile_title_classifier
-from app.services.normalization import compute_batch_fingerprint, deduplicate_samples, legacy_price_to_fen
+from app.services.normalization import (
+    compute_batch_fingerprint,
+    deduplicate_samples,
+    legacy_price_to_fen,
+)
+
+BROWSER_MARKET = "browser_market"
 
 
 @dataclass(frozen=True)
@@ -324,7 +330,9 @@ def get_run_by_id(db_path: Path, run_id: int) -> CollectionRunOut | None:
 def get_latest_success_run(db_path: Path) -> CollectionRunOut | None:
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM collection_runs WHERE status = 'success' AND replayed_run_id IS NULL ORDER BY id DESC LIMIT 1"
+            """SELECT * FROM collection_runs WHERE status = 'success' AND replayed_run_id IS NULL
+               AND trigger_type != ? ORDER BY id DESC LIMIT 1""",
+            (BROWSER_MARKET,),
         ).fetchone()
     return _row_to_run(row) if row is not None else None
 
@@ -332,7 +340,8 @@ def get_latest_success_run(db_path: Path) -> CollectionRunOut | None:
 def get_latest_run(db_path: Path) -> CollectionRunOut | None:
     with get_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM collection_runs ORDER BY id DESC LIMIT 1"
+            "SELECT * FROM collection_runs WHERE trigger_type != ? ORDER BY id DESC LIMIT 1",
+            (BROWSER_MARKET,),
         ).fetchone()
     return _row_to_run(row) if row is not None else None
 
@@ -503,16 +512,18 @@ def capture_run_v1(row: sqlite3.Row) -> CaptureRunV1:
     )
 
 
-def _capture_run_rows(conn: sqlite3.Connection, dataset: Dataset) -> list[sqlite3.Row]:
+def _capture_run_rows(
+    conn: sqlite3.Connection, dataset: Dataset, *, include_browser: bool = True,
+) -> list[sqlite3.Row]:
     return conn.execute(
         """
         SELECT cr.*, (
             SELECT COUNT(*) FROM product_observations po
             WHERE po.run_id = COALESCE(cr.replayed_run_id, cr.id) AND po.is_demo = cr.is_demo
         ) AS dataset_observation_count
-        FROM collection_runs cr WHERE cr.is_demo = ?
+        FROM collection_runs cr WHERE cr.is_demo = ? AND (? OR cr.trigger_type != ?)
         """,
-        (int(dataset == "demo"),),
+        (int(dataset == "demo"), include_browser, BROWSER_MARKET),
     ).fetchall()
 
 
@@ -527,7 +538,7 @@ def list_capture_runs_v1(db_path: Path, dataset: Dataset) -> list[CaptureRunV1]:
 def select_board_runs(
     conn: sqlite3.Connection, dataset: Dataset,
 ) -> tuple[CaptureRunV1 | None, CaptureRunV1 | None]:
-    rows = _capture_run_rows(conn, dataset)
+    rows = _capture_run_rows(conn, dataset, include_browser=False)
     complete = max(
         (row for row in rows if row["status"] == "success" and row["coverage_complete"] and row["replayed_run_id"] is None),
         key=lambda row: (datetime.fromisoformat(row["observed_at"]), row["id"]),
