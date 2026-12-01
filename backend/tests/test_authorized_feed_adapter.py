@@ -2,8 +2,10 @@ import json
 
 import httpx
 import pytest
-
-from app.adapters.authorized_feed_adapter import AuthorizedFeedCollector, AuthorizedFeedError
+from app.adapters.authorized_feed_adapter import (
+    AuthorizedFeedCollector,
+    AuthorizedFeedError,
+)
 
 
 def test_preserves_zero_and_reports_missing_coverage():
@@ -54,12 +56,11 @@ def test_invalid_responses_fail_without_upstream_details(status, updates):
 def test_v1_feed_capture_and_schedule_use_configured_source(test_settings, monkeypatch, caplog):
     from datetime import datetime
 
-    from fastapi.testclient import TestClient
-    from pydantic import SecretStr
-
     from app.main import create_app
     from app.services import capture_service
     from app.services.scheduler_service import run_capture_scheduler_tick
+    from fastapi.testclient import TestClient
+    from pydantic import SecretStr
     from test_api_v1 import await_job
 
     token = "local-test-token"
@@ -76,11 +77,12 @@ def test_v1_feed_capture_and_schedule_use_configured_source(test_settings, monke
         requests.append(request)
         if len(requests) == 3:
             return httpx.Response(401, json={"details": token})
+        upstream_title = token if len(requests) == 4 else "Alpha"
         return httpx.Response(200, json={
             "observed_at": "2026-11-01T01:00:00Z",
             "covered_keywords": ["Alpha"], "failed_keywords": ["Beta"],
             "observations": [{
-                "item_id": "mock-88", "title": "Alpha", "listing_url": "https://example.test/item/88",
+                "item_id": "mock-88", "title": upstream_title, "listing_url": "https://example.test/item/88",
                 "seller_id": "seller-one", "price_fen": 2900, "want_count": 0, "view_count": None,
             }],
         })
@@ -128,6 +130,11 @@ def test_v1_feed_capture_and_schedule_use_configured_source(test_settings, monke
         failed = await_job(client, client.post("/api/v1/capture-runs", json=request), expected="failed")
         assert failed["error"]["code"] == "capture_source_unavailable"
         assert token not in json.dumps(failed) and feed_url not in json.dumps(failed)
+        echoed = await_job(client, client.post("/api/v1/capture-runs", json=request), expected="failed")
+        assert echoed["error"]["code"] == "capture_source_unavailable"
+        assert token not in json.dumps(echoed)
+        rows = client.get("/api/v1/observations", params={"item_id": "mock-88"}).json()["items"]
+        assert len(rows) == 1 and rows[0]["title"] == "Alpha"
 
     invalid_settings = test_settings.model_copy(update={
         "authorized_feed_url": "http://feed.example.test/observations",
@@ -141,5 +148,28 @@ def test_v1_feed_capture_and_schedule_use_configured_source(test_settings, monke
         assert schedule["next_run_at"] is None
         assert run_capture_scheduler_tick(test_settings.db_path, now_utc=due) is None
         assert client.get("/api/v1/opportunities").status_code == 200
-    assert len(requests) == 3
+    assert len(requests) == 4
     assert token not in caplog.text
+
+@pytest.mark.parametrize("row", [
+    {"title": "raw local-test-token"},
+    {"seller_id": "local-test-token"},
+    {"description": "local-test-token"},
+    {"item_id": "local-test-token"},
+    {"listing_url": "https://example.test/local%2Dtest%2Dtoken"},
+    {"listing_url": "https://example.test:70000/item/1"},
+    {"listing_url": "https://example.test\\evil.test/item/1"},
+    {"cover_url": "https://example.test/a\tb"},
+])
+def test_rejects_secret_echo_and_invalid_product_urls(row):
+    payload = {
+        "observed_at": "2026-11-01T01:00:00Z",
+        "covered_keywords": ["Alpha"], "failed_keywords": [],
+        "observations": [{
+            "item_id": "1", "title": "Alpha", "listing_url": "https://example.test/item/1",
+        } | row],
+    }
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+        adapter = AuthorizedFeedCollector(client, "https://feed.example.com/observations", token="local-test-token")
+        with pytest.raises(AuthorizedFeedError, match="^授权数据源请求失败或响应格式无效$"):
+            adapter.capture(keywords=["Alpha"])
