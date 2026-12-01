@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 async def _scheduler_loop(settings: Settings, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
-            await asyncio.to_thread(run_capture_scheduler_tick, settings.db_path)
+            await asyncio.to_thread(run_capture_scheduler_tick, settings.db_path, settings=settings)
         except Exception:
             logger.exception("Scheduled v1 capture tick failed unexpectedly")
         try:
@@ -49,7 +49,7 @@ def create_app(settings: Settings | None = None, *, copywriter: CopywriterAdapte
     jobs.register("generate_draft", partial(prepare_draft, app_settings.db_path, copywriter=copywriter))
     jobs.register("import", partial(prepare_import, app_settings.db_path), on_failure=record_import_failure)
     jobs.register(
-        "capture", partial(prepare_capture, app_settings.db_path, app_settings.fixtures_dir),
+        "capture", partial(prepare_capture, app_settings.db_path, app_settings.fixtures_dir, settings=app_settings),
         on_failure=record_capture_failure,
     )
 

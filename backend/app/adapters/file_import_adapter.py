@@ -310,6 +310,36 @@ def _v1_listing_url(row: dict[str, Any]) -> str | None:
     return _v1_string(row.get("url"), "listing_url")
 
 
+def normalize_v1_observation(
+    row: Any, *, source: str, is_demo: bool, observed_at: str, allow_legacy_aliases: bool = False,
+) -> NormalizedSample:
+    if not isinstance(row, dict) or None in row:
+        raise ValueError("商品行格式无效")
+    item_id = _v1_string(row.get("item_id"), "item_id")
+    title = _v1_string(row.get("title"), "title")
+    url = _v1_listing_url(row) if allow_legacy_aliases else _v1_string(row.get("listing_url"), "listing_url")
+    if not item_id or not title or not url:
+        raise ValueError("每条样本必须包含 item_id、title 和 listing_url")
+    price_fen = _v1_price_fen(row) if allow_legacy_aliases else _v1_integer(row.get("price_fen"), "price_fen")
+    row_observed_at = _v1_string(row.get("observed_at"), "observed_at")
+    return NormalizedSample(
+        item_id=item_id,
+        title=title,
+        url=url,
+        seller_id=_v1_string(row.get("seller_id"), "seller_id"),
+        price=price_fen / 100 if price_fen is not None else None,
+        price_fen=price_fen,
+        want_count=_v1_integer(row.get("want_count"), "want_count"),
+        view_count=_v1_integer(row.get("view_count"), "view_count"),
+        description=_v1_string(row.get("description"), "description"),
+        cover_url=_v1_string(row.get("cover_url"), "cover_url"),
+        source=source,
+        observed_at=utc_timestamp(row_observed_at) if row_observed_at else observed_at,
+        matched_keywords=parse_keywords(row.get("matched_keywords")) if allow_legacy_aliases else [],
+        is_demo=is_demo,
+    )
+
+
 def parse_v1_import(
     content: bytes, *, file_format: str, source: str, is_demo: bool, observed_at: str
 ) -> list[NormalizedSample]:
@@ -330,33 +360,9 @@ def parse_v1_import(
     samples = []
     for index, row in enumerate(records, start=1):
         try:
-            if not isinstance(row, dict) or None in row:
-                raise ValueError("商品行格式无效")
-            item_id = _v1_string(row.get("item_id"), "item_id")
-            title = _v1_string(row.get("title"), "title")
-            url = _v1_listing_url(row)
-            if not item_id or not title or not url:
-                raise ValueError("每条样本必须包含 item_id、title 和 listing_url")
-            price_fen = _v1_price_fen(row)
-            row_observed_at = _v1_string(row.get("observed_at"), "observed_at")
-            samples.append(
-                NormalizedSample(
-                    item_id=item_id,
-                    title=title,
-                    url=url,
-                    seller_id=_v1_string(row.get("seller_id"), "seller_id"),
-                    price=price_fen / 100 if price_fen is not None else None,
-                    price_fen=price_fen,
-                    want_count=_v1_integer(row.get("want_count"), "want_count"),
-                    view_count=_v1_integer(row.get("view_count"), "view_count"),
-                    description=_v1_string(row.get("description"), "description"),
-                    cover_url=_v1_string(row.get("cover_url"), "cover_url"),
-                    source=source,
-                    observed_at=utc_timestamp(row_observed_at) if row_observed_at else observed_at,
-                    matched_keywords=parse_keywords(row.get("matched_keywords")),
-                    is_demo=is_demo,
-                )
-            )
+            samples.append(normalize_v1_observation(
+                row, source=source, is_demo=is_demo, observed_at=observed_at, allow_legacy_aliases=True,
+            ))
         except ValueError as exc:
             raise ValueError(f"商品行 {index}: {exc}") from exc
     return samples

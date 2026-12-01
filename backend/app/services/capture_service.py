@@ -1,4 +1,4 @@
-"""Offline capture sources and the shared v1 queue entry point."""
+"""Capture sources and the shared v1 queue entry point."""
 
 from __future__ import annotations
 
@@ -6,8 +6,12 @@ import sqlite3
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from httpx import Client
+
+from app.adapters.authorized_feed_adapter import AUTHORIZED_FEED_ID, AuthorizedFeedCollector, AuthorizedFeedError
 from app.adapters.offline_adapter import OfflineCollectorError, OfflineFixtureCollectorAdapter
 from app.api_errors import ApiError, utc_timestamp
+from app.config import Settings
 from app.db import get_connection, utc_now_iso
 from app.schemas import Dataset
 from app.services.ingestion_service import BatchMetadata, ingest_samples, record_batch_failure, record_capture_replay
@@ -22,34 +26,42 @@ CAPTURE_ROUTE = "/api/v1/capture-runs"
 class CaptureSource:
     name: str
     dataset: Dataset
-    fixture: str
+    fixture: str | None = None
 
 
 SOURCES = {
     "offline-day1": CaptureSource("首日离线演示", "demo", "offline_day1.json"),
     "offline-day2": CaptureSource("次日离线演示", "demo", "offline_day2.json"),
+    AUTHORIZED_FEED_ID: CaptureSource("授权市场数据", "market"),
 }
 
 
-def get_capture_source(source_id: str) -> CaptureSource:
-    if source_id not in SOURCES:
+def available_capture_sources(settings: Settings | None = None) -> dict[str, CaptureSource]:
+    feed_configured = settings is not None and settings.authorized_feed_configured
+    return {key: source for key, source in SOURCES.items() if source.fixture is not None or feed_configured}
+
+
+def get_capture_source(source_id: str, settings: Settings | None = None) -> CaptureSource:
+    sources = available_capture_sources(settings)
+    if source_id not in sources:
         raise ApiError(404, "capture_source_not_found", "采集来源不存在", {"source_id": source_id})
-    return SOURCES[source_id]
+    return sources[source_id]
 
 
 def enqueue_capture(
     db_path: Path, *, source_id: str, trigger: str, scheduled_day: str | None = None,
     idempotency_key: str | None = None, connection: sqlite3.Connection | None = None,
+    settings: Settings | None = None,
 ) -> str:
     if connection is None:
         with get_connection(db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             return enqueue_capture(
                 db_path, source_id=source_id, trigger=trigger, scheduled_day=scheduled_day,
-                idempotency_key=idempotency_key, connection=conn,
+                idempotency_key=idempotency_key, connection=conn, settings=settings,
             )
     conn = connection
-    source = get_capture_source(source_id)
+    source = get_capture_source(source_id, settings)
     if scheduled_day is not None:
         existing = conn.execute(
             "SELECT job_id FROM scheduled_capture_days WHERE local_day = ?", (scheduled_day,),
@@ -96,14 +108,28 @@ def enqueue_capture(
     return job_id
 
 
-def prepare_capture(db_path: Path, fixtures_dir: Path, job: Job) -> Finalize:
+def prepare_capture(
+    db_path: Path, fixtures_dir: Path, job: Job, *, settings: Settings | None = None,
+) -> Finalize:
     payload = job.payload
-    source = get_capture_source(payload["source_id"])
+    source = available_capture_sources(settings).get(payload["source_id"])
+    if source is None:
+        raise ApiError(503, "capture_source_unavailable", "采集来源当前不可用")
     batch = BatchMetadata(**payload["batch"])
     terms = enabled_search_terms(batch.model_snapshot)
     try:
-        result = OfflineFixtureCollectorAdapter(fixtures_dir, source.fixture).capture(keywords=list(terms.values()))
+        keywords = list(terms.values())
+        if source.fixture is not None:
+            result = OfflineFixtureCollectorAdapter(fixtures_dir, source.fixture).capture(keywords=keywords)
+        else:
+            assert settings is not None
+            with Client(trust_env=False) as client:
+                result = AuthorizedFeedCollector(
+                    client, settings.authorized_feed_url, token=settings.authorized_feed_token.get_secret_value(),
+                ).capture(keywords=keywords)
         observed_at = utc_timestamp(result.observed_at)
+    except AuthorizedFeedError as exc:
+        raise ApiError(503, "capture_source_unavailable", str(exc)) from None
     except (OfflineCollectorError, OSError, ValueError) as exc:
         raise ApiError(503, "capture_source_unavailable", "无法读取离线采集来源") from exc
 

@@ -14,7 +14,7 @@ from app.schemas import (
     CollectionStatusOut,
     TriggerCollectionRequest,
 )
-from app.services.capture_service import SOURCES, enqueue_capture
+from app.services.capture_service import available_capture_sources, enqueue_capture
 from app.services.ingestion_service import list_runs
 from app.services.ranking_service import build_collection_status
 from app.services.scheduler_service import (
@@ -117,11 +117,14 @@ class CaptureScheduleRequest(CaptureRequest):
 
 @v1_router.get("/capture-sources")
 def get_capture_sources(request: Request) -> dict:
-    fixtures = request.app.state.settings.fixtures_dir
+    settings = request.app.state.settings
+    fixtures = settings.fixtures_dir
     items = []
-    for source_id, source in SOURCES.items():
-        path = (fixtures / source.fixture).resolve()
-        available = path.parent == fixtures.resolve() and path.is_file()
+    for source_id, source in available_capture_sources(settings).items():
+        available = True
+        if source.fixture is not None:
+            path = (fixtures / source.fixture).resolve()
+            available = path.parent == fixtures.resolve() and path.is_file()
         items.append({
             "id": source_id, "name": source.name, "dataset": source.dataset,
             "available": available, "unavailable_reason": None if available else "找不到离线样本文件",
@@ -131,14 +134,15 @@ def get_capture_sources(request: Request) -> dict:
 
 @v1_router.get("/capture-schedule")
 def get_capture_schedule_route(request: Request) -> dict:
-    return get_capture_schedule(request.app.state.settings.db_path)
+    settings = request.app.state.settings
+    return get_capture_schedule(settings.db_path, settings=settings)
 
 
 @v1_router.put("/capture-schedule")
 def put_capture_schedule_route(request: Request, payload: CaptureScheduleRequest) -> dict:
     return update_capture_schedule(
         request.app.state.settings.db_path, enabled=payload.enabled, source_id=payload.source_id,
-        timezone_name=payload.timezone, local_time=payload.local_time,
+        timezone_name=payload.timezone, local_time=payload.local_time, settings=request.app.state.settings,
     )
 
 
@@ -149,5 +153,5 @@ def post_capture_run(
 ) -> dict:
     return {"job_id": enqueue_capture(
         request.app.state.settings.db_path, source_id=payload.source_id,
-        trigger="capture_manual", idempotency_key=idempotency_key,
+        trigger="capture_manual", idempotency_key=idempotency_key, settings=request.app.state.settings,
     )}

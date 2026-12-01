@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.adapters.offline_adapter import OfflineCollectorError, OfflineFixtureCollectorAdapter
 from app.api_errors import ApiError
+from app.config import Settings
 from app.db import get_connection, utc_now_iso
 from app.schemas import (
     CollectionRunOut,
@@ -18,7 +19,7 @@ from app.schemas import (
     ImportResultOut,
     ModelCreate,
 )
-from app.services.capture_service import enqueue_capture, get_capture_source
+from app.services.capture_service import SOURCES, available_capture_sources, enqueue_capture, get_capture_source
 from app.services.ingestion_service import ingest_samples, record_failed_run
 from app.services.matching_service import create_model, list_models
 
@@ -296,13 +297,15 @@ def _capture_target(schedule: sqlite3.Row, now: datetime) -> tuple[datetime, str
     return target, local_now.date().isoformat()
 
 
-def get_capture_schedule(db_path: Path, *, now_utc: datetime | None = None) -> dict:
+def get_capture_schedule(
+    db_path: Path, *, now_utc: datetime | None = None, settings: Settings | None = None,
+) -> dict:
     now = now_utc or datetime.now(timezone.utc)
     with get_connection(db_path) as conn:
         conn.execute("BEGIN")
         row = conn.execute("SELECT * FROM capture_schedule WHERE id = 1").fetchone()
         next_run_at = None
-        if row["enabled"]:
+        if row["enabled"] and row["source_id"] in available_capture_sources(settings):
             target, day = _capture_target(row, now)
             scheduled = conn.execute(
                 "SELECT 1 FROM scheduled_capture_days WHERE local_day = ?", (day,),
@@ -310,6 +313,7 @@ def get_capture_schedule(db_path: Path, *, now_utc: datetime | None = None) -> d
             if scheduled is not None:
                 target += timedelta(days=1)
             next_run_at = target.astimezone(timezone.utc).isoformat()
+        source = SOURCES.get(row["source_id"])
         results = conn.execute(
             """
             SELECT
@@ -319,7 +323,7 @@ def get_capture_schedule(db_path: Path, *, now_utc: datetime | None = None) -> d
             FROM collection_runs
             WHERE source = ? AND is_demo = ? AND trigger_type IN ('capture_manual', 'capture_scheduled')
             """,
-            (row["source_id"], int(get_capture_source(row["source_id"]).dataset == "demo")),
+            (row["source_id"], int(source is not None and source.dataset == "demo")),
         ).fetchone()
     return {
         "enabled": bool(row["enabled"]), "source_id": row["source_id"],
@@ -330,8 +334,9 @@ def get_capture_schedule(db_path: Path, *, now_utc: datetime | None = None) -> d
 
 def update_capture_schedule(
     db_path: Path, *, enabled: bool, source_id: str, timezone_name: str, local_time: str,
+    settings: Settings | None = None,
 ) -> dict:
-    get_capture_source(source_id)
+    get_capture_source(source_id, settings)
     try:
         _safe_zone(timezone_name)
     except ValueError as exc:
@@ -341,21 +346,24 @@ def update_capture_schedule(
             "UPDATE capture_schedule SET enabled = ?, source_id = ?, timezone = ?, local_time = ? WHERE id = 1",
             (int(enabled), source_id, timezone_name, local_time),
         )
-    return get_capture_schedule(db_path)
+    return get_capture_schedule(db_path, settings=settings)
 
 
-def run_capture_scheduler_tick(db_path: Path, *, now_utc: datetime | None = None) -> str | None:
+def run_capture_scheduler_tick(
+    db_path: Path, *, now_utc: datetime | None = None, settings: Settings | None = None,
+) -> str | None:
     now = now_utc or datetime.now(timezone.utc)
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM capture_schedule WHERE id = 1").fetchone()
-        if not row["enabled"]:
+        if not row["enabled"] or row["source_id"] not in available_capture_sources(settings):
             return None
         target, day = _capture_target(row, now)
         if now < target.astimezone(timezone.utc):
             return None
         return enqueue_capture(
             db_path, source_id=row["source_id"], trigger="capture_scheduled", scheduled_day=day, connection=conn,
+            settings=settings,
         )
 
 
@@ -363,7 +371,8 @@ def latest_capture_due_at(
     conn: sqlite3.Connection, dataset: Dataset, *, now_utc: datetime | None = None,
 ) -> datetime | None:
     row = conn.execute("SELECT * FROM capture_schedule WHERE id = 1").fetchone()
-    if not row["enabled"] or get_capture_source(row["source_id"]).dataset != dataset:
+    source = SOURCES.get(row["source_id"])
+    if not row["enabled"] or source is None or source.dataset != dataset:
         return None
     now = now_utc or datetime.now(timezone.utc)
     target, _ = _capture_target(row, now)
