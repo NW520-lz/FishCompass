@@ -56,18 +56,18 @@ class AuthorizedFeedCollector:
                 normalize_v1_observation(row, source=AUTHORIZED_FEED_ID, is_demo=False, observed_at=observed_at)
                 for row in observations
             ]
-            for sample in samples:
-                _validate_product_url(sample.url)
-                if sample.cover_url is not None:
-                    _validate_product_url(sample.cover_url)
             result = CaptureResult(
                 samples=samples,
                 covered_keywords=[word for key, word in requested.items() if key in covered],
                 failed_keywords=[word for key, word in requested.items() if key not in covered],
                 observed_at=observed_at,
             )
-            if self.token and _contains_credential(asdict(result), self.token):
-                raise ValueError
+            if self.token:
+                outward_data = asdict(result)
+                for sample in outward_data["samples"]:
+                    del sample["source"]
+                if _contains_credential(outward_data, self.token):
+                    raise ValueError
             return result
         except (httpx.HTTPError, httpx.InvalidURL, TypeError, ValueError):
             raise AuthorizedFeedError("授权数据源请求失败或响应格式无效") from None
@@ -80,17 +80,6 @@ def _coverage(values: Any, requested: dict[str, str]) -> set[str]:
     if "" in terms or not terms <= requested.keys():
         raise ValueError
     return terms
-
-
-def _validate_product_url(value: str) -> None:
-    if "\\" in value or any(char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
-        raise ValueError
-    url = urlsplit(value)
-    if url.scheme not in {"http", "https"} or not url.hostname or url.username is not None:
-        raise ValueError
-    port = url.port
-    if port is not None and not 0 < port <= 65535:
-        raise ValueError
 
 
 def _contains_credential(value: Any, token: str) -> bool:

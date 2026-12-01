@@ -17,6 +17,7 @@ from app.adapters.copywriter_base import CopywriterAdapter
 from app.api_errors import install_error_handlers
 from app.config import Settings
 from app.db import init_db
+from app.db_lock import lock_db
 from app.routers import collections, drafts, listings, models, opportunities, samples, v1
 from app.services.capture_service import prepare_capture, record_capture_failure
 from app.services.draft_service import prepare_draft
@@ -55,27 +56,30 @@ def create_app(settings: Settings | None = None, *, copywriter: CopywriterAdapte
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        init_db(
-            app_settings.db_path,
-            default_ai_base_url=app_settings.openai_base_url,
-            default_ai_key=app_settings.openai_api_key,
-            default_ai_model=app_settings.openai_model,
-        )
-        jobs.recover_interrupted()
-        stop_jobs = asyncio.Event()
-        jobs_task = asyncio.create_task(jobs.run(stop_jobs))
-        stop_scheduler = asyncio.Event()
-        scheduler_task: asyncio.Task | None = None
-        if app_settings.enable_scheduler:
-            scheduler_task = asyncio.create_task(_scheduler_loop(app_settings, stop_scheduler))
-        try:
-            yield
-        finally:
-            if scheduler_task is not None:
-                stop_scheduler.set()
-                await scheduler_task
-            stop_jobs.set()
-            await jobs_task
+        with lock_db(app_settings.db_path):
+            init_db(
+                app_settings.db_path,
+                default_ai_base_url=app_settings.openai_base_url,
+                default_ai_key=app_settings.openai_api_key,
+                default_ai_model=app_settings.openai_model,
+            )
+            jobs.recover_interrupted()
+            stop_jobs = asyncio.Event()
+            jobs_task = asyncio.create_task(jobs.run(stop_jobs))
+            stop_scheduler = asyncio.Event()
+            scheduler_task: asyncio.Task | None = None
+            if app_settings.enable_scheduler:
+                scheduler_task = asyncio.create_task(_scheduler_loop(app_settings, stop_scheduler))
+            try:
+                yield
+            finally:
+                try:
+                    if scheduler_task is not None:
+                        stop_scheduler.set()
+                        await scheduler_task
+                finally:
+                    stop_jobs.set()
+                    await jobs_task
 
     app = FastAPI(
         title="FishCompass API",

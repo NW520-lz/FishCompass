@@ -302,75 +302,76 @@ def test_ticket_05_readiness_gate_draft_generation_and_mock_ai(
     assert ai_draft.version_label == "v2"
 
 
-def test_ticket_06_and_restart_persistence(client: TestClient, test_settings: Settings):
-    client.post("/api/collections/load-demo")
-    models = {m["name"]: m for m in client.get("/api/models").json()}
-    claude = models["Claude Code"]
+def test_ticket_06_and_restart_persistence(test_settings: Settings):
+    with TestClient(create_app(test_settings)) as client:
+        client.post("/api/collections/load-demo")
+        models = {m["name"]: m for m in client.get("/api/models").json()}
+        claude = models["Claude Code"]
 
-    d1 = client.post(f"/api/models/{claude['id']}/drafts/generate", json={"version_label": "v1-低价引流"}).json()
-    d2 = client.post(f"/api/models/{claude['id']}/drafts/generate", json={"version_label": "v2-高客单套餐"}).json()
+        d1 = client.post(f"/api/models/{claude['id']}/drafts/generate", json={"version_label": "v1-低价引流"}).json()
+        d2 = client.post(f"/api/models/{claude['id']}/drafts/generate", json={"version_label": "v2-高客单套餐"}).json()
 
-    l1 = client.post(
-        "/api/listings",
-        json={
-            "draft_id": d1["id"],
-            "xianyu_url": "https://www.goofish.com/item?id=my-listing-01",
-            "published_at": "2026-11-24",
-            "status": "active",
-            "notes": "主图版A",
-        },
-    ).json()
-    l2 = client.post(
-        "/api/listings",
-        json={
-            "draft_id": d2["id"],
-            "xianyu_url": "https://www.goofish.com/item?id=my-listing-02",
-            "published_at": "2026-11-24",
-            "status": "active",
-            "notes": "主图版B",
-        },
-    ).json()
+        l1 = client.post(
+            "/api/listings",
+            json={
+                "draft_id": d1["id"],
+                "xianyu_url": "https://www.goofish.com/item?id=my-listing-01",
+                "published_at": "2026-11-24",
+                "status": "active",
+                "notes": "主图版A",
+            },
+        ).json()
+        l2 = client.post(
+            "/api/listings",
+            json={
+                "draft_id": d2["id"],
+                "xianyu_url": "https://www.goofish.com/item?id=my-listing-02",
+                "published_at": "2026-11-24",
+                "status": "active",
+                "notes": "主图版B",
+            },
+        ).json()
 
-    # Listing 1: Day 1 has explicit 0 valid inquiries; Day 2 has 4; Day 8 is outside 7-day window!
-    client.put(
-        f"/api/listings/{l1['id']}/metrics/2026-11-24",
-        json={"views": 100, "wants": 3, "valid_inquiries": 0, "notes": "首日零咨询"},
-    )
-    client.put(
-        f"/api/listings/{l1['id']}/metrics/2026-11-25",
-        json={"views": 180, "wants": 6, "valid_inquiries": 4, "notes": "第二天有询盘"},
-    )
-    client.put(
-        f"/api/listings/{l1['id']}/metrics/2026-12-01",
-        json={"views": 999, "wants": 99, "valid_inquiries": 50, "notes": "第8天不应计入前7天对比"},
-    )
+        # Listing 1: Day 1 has explicit 0 valid inquiries; Day 2 has 4; Day 8 is outside 7-day window!
+        client.put(
+            f"/api/listings/{l1['id']}/metrics/2026-11-24",
+            json={"views": 100, "wants": 3, "valid_inquiries": 0, "notes": "首日零咨询"},
+        )
+        client.put(
+            f"/api/listings/{l1['id']}/metrics/2026-11-25",
+            json={"views": 180, "wants": 6, "valid_inquiries": 4, "notes": "第二天有询盘"},
+        )
+        client.put(
+            f"/api/listings/{l1['id']}/metrics/2026-12-01",
+            json={"views": 999, "wants": 99, "valid_inquiries": 50, "notes": "第8天不应计入前7天对比"},
+        )
 
-    # Listing 2: Day 1 recorded 0 valid inquiries explicitly; Day 2 left blank (not recorded)
-    client.put(
-        f"/api/listings/{l2['id']}/metrics/2026-11-24",
-        json={"views": 80, "wants": 2, "valid_inquiries": 0, "notes": ""},
-    )
+        # Listing 2: Day 1 recorded 0 valid inquiries explicitly; Day 2 left blank (not recorded)
+        client.put(
+            f"/api/listings/{l2['id']}/metrics/2026-11-24",
+            json={"views": 80, "wants": 2, "valid_inquiries": 0, "notes": ""},
+        )
 
-    # Listing 3: Bound to draft, zero metric rows yet -> valid_inquiries_7d must be None, NOT 0
-    l3 = client.post(
-        "/api/listings",
-        json={
-            "draft_id": d2["id"],
-            "xianyu_url": "https://www.goofish.com/item?id=my-listing-03",
-            "published_at": "2026-11-28",
-            "status": "active",
-            "notes": "刚上架未录入",
-        },
-    ).json()
+        # Listing 3: Bound to draft, zero metric rows yet -> valid_inquiries_7d must be None, NOT 0
+        l3 = client.post(
+            "/api/listings",
+            json={
+                "draft_id": d2["id"],
+                "xianyu_url": "https://www.goofish.com/item?id=my-listing-03",
+                "published_at": "2026-11-28",
+                "status": "active",
+                "notes": "刚上架未录入",
+            },
+        ).json()
 
-    cmp_rows = client.get("/api/listings/compare?as_of=2026-11-30").json()
-    by_lid = {row["listing"]["id"]: row for row in cmp_rows}
+        cmp_rows = client.get("/api/listings/compare?as_of=2026-11-30").json()
+        by_lid = {row["listing"]["id"]: row for row in cmp_rows}
 
-    assert [row["listing"]["id"] for row in cmp_rows] == [l1["id"], l2["id"], l3["id"]]
-    assert by_lid[l1["id"]]["valid_inquiries_7d"] == 4
-    assert by_lid[l1["id"]]["window_complete"] is True
-    assert by_lid[l2["id"]]["valid_inquiries_7d"] == 0
-    assert by_lid[l3["id"]]["valid_inquiries_7d"] is None
+        assert [row["listing"]["id"] for row in cmp_rows] == [l1["id"], l2["id"], l3["id"]]
+        assert by_lid[l1["id"]]["valid_inquiries_7d"] == 4
+        assert by_lid[l1["id"]]["window_complete"] is True
+        assert by_lid[l2["id"]]["valid_inquiries_7d"] == 0
+        assert by_lid[l3["id"]]["valid_inquiries_7d"] is None
 
     # Simulate process restart with a brand new FastAPI app instance on the same SQLite DB
     restarted_app = create_app(

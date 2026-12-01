@@ -173,3 +173,19 @@ def test_rejects_secret_echo_and_invalid_product_urls(row):
         adapter = AuthorizedFeedCollector(client, "https://feed.example.com/observations", token="local-test-token")
         with pytest.raises(AuthorizedFeedError, match="^授权数据源请求失败或响应格式无效$"):
             adapter.capture(keywords=["Alpha"])
+
+
+@pytest.mark.parametrize("title,succeeds", [("Example", True), ("upstream%20feed", False)])
+def test_short_feed_token_ignores_generated_source_but_checks_upstream_values(title, succeeds):
+    payload = {
+        "observed_at": "2026-11-01T01:00:00Z",
+        "covered_keywords": ["Alpha"], "failed_keywords": [],
+        "observations": [{"item_id": "88", "title": title, "listing_url": "https://example.test/item"}],
+    }
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+        adapter = AuthorizedFeedCollector(client, "https://feed.example.test/observations", token="feed")
+        if succeeds:
+            assert adapter.capture(keywords=["Alpha"]).samples[0].source == "authorized-feed"
+        else:
+            with pytest.raises(AuthorizedFeedError):
+                adapter.capture(keywords=["Alpha"])

@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from app.adapters.collector_base import NormalizedSample
+from app.adapters.product_urls import validate_product_url
 from app.api_errors import utc_timestamp
 
 MISSING_TOKENS = {"", "null", "none", "nil", "na", "n/a", "-", "—", "未知"}
@@ -19,6 +20,7 @@ FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "item_id": ("item_id", "id", "商品id", "商品ID"),
     "title": ("title", "商品标题", "标题"),
     "url": ("url", "detail_url", "link", "商品链接", "链接", "原链接"),
+    "cover_url": ("cover_url",),
     "seller_id": ("seller_id", "seller", "卖家标识", "卖家id", "卖家ID"),
     "seller_name": ("seller_name", "卖家名称", "卖家昵称", "卖家"),
     "price": ("price", "标价", "价格", "商品价格"),
@@ -141,7 +143,10 @@ def normalize_raw_record(
     """Convert one raw CSV/JSON object into a NormalizedSample."""
     item_id = parse_optional_str(_pick_raw(raw, "item_id"))
     title = parse_optional_str(_pick_raw(raw, "title"))
-    url = parse_optional_str(_pick_raw(raw, "url"))
+    raw_url = _pick_raw(raw, "url")
+    url = None if _is_missing(raw_url) else validate_product_url(raw_url, "url")
+    raw_cover_url = _pick_raw(raw, "cover_url")
+    cover_url = None if _is_missing(raw_cover_url) else validate_product_url(raw_cover_url, "cover_url")
     if not item_id or not title or not url:
         raise ValueError("每条样本必须包含 item_id（商品ID）、title（标题）和 url（链接）")
 
@@ -159,6 +164,7 @@ def normalize_raw_record(
         item_id=item_id,
         title=title,
         url=url,
+        cover_url=cover_url,
         seller_id=parse_optional_str(_pick_raw(raw, "seller_id")),
         seller_name=parse_optional_str(_pick_raw(raw, "seller_name")),
         price=parse_optional_float(_pick_raw(raw, "price")),
@@ -303,13 +309,6 @@ def _v1_price_fen(row: dict[str, Any]) -> int | None:
     return None
 
 
-def _v1_listing_url(row: dict[str, Any]) -> str | None:
-    raw_url = row.get("listing_url")
-    if raw_url is not None and (not isinstance(raw_url, str) or raw_url.strip()):
-        return _v1_string(raw_url, "listing_url")
-    return _v1_string(row.get("url"), "listing_url")
-
-
 def normalize_v1_observation(
     row: Any, *, source: str, is_demo: bool, observed_at: str, allow_legacy_aliases: bool = False,
 ) -> NormalizedSample:
@@ -317,7 +316,10 @@ def normalize_v1_observation(
         raise ValueError("商品行格式无效")
     item_id = _v1_string(row.get("item_id"), "item_id")
     title = _v1_string(row.get("title"), "title")
-    url = _v1_listing_url(row) if allow_legacy_aliases else _v1_string(row.get("listing_url"), "listing_url")
+    raw_url = row.get("listing_url")
+    if allow_legacy_aliases and (raw_url is None or isinstance(raw_url, str) and not raw_url.strip()):
+        raw_url = row.get("url")
+    url = validate_product_url(raw_url, "listing_url")
     if not item_id or not title or not url:
         raise ValueError("每条样本必须包含 item_id、title 和 listing_url")
     price_fen = _v1_price_fen(row) if allow_legacy_aliases else _v1_integer(row.get("price_fen"), "price_fen")
@@ -332,7 +334,7 @@ def normalize_v1_observation(
         want_count=_v1_integer(row.get("want_count"), "want_count"),
         view_count=_v1_integer(row.get("view_count"), "view_count"),
         description=_v1_string(row.get("description"), "description"),
-        cover_url=_v1_string(row.get("cover_url"), "cover_url"),
+        cover_url=validate_product_url(row.get("cover_url"), "cover_url"),
         source=source,
         observed_at=utc_timestamp(row_observed_at) if row_observed_at else observed_at,
         matched_keywords=parse_keywords(row.get("matched_keywords")) if allow_legacy_aliases else [],

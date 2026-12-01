@@ -16,6 +16,7 @@ data/*.db-shm
 data/*.db-journal
 *.sqlite3
 *.sqlite3-*
+*.fishcompass-lock
 
 # Node / Vite
 frontend/node_modules/

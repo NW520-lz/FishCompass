@@ -129,9 +129,10 @@ def test_v1_import_validation_and_errors(client):
         assert set(response.json()["error"]) == {"code", "message", "fields"}
 
 
-def test_v1_completed_job_survives_restart_and_upload_is_cleared(client, test_settings):
-    response = submit_import(client, "2026-11-01T01:00:00Z", csv_sample(), key="restart")
-    job = await_job(client, response)
+def test_v1_completed_job_survives_restart_and_upload_is_cleared(test_settings):
+    with TestClient(create_app(test_settings)) as client:
+        response = submit_import(client, "2026-11-01T01:00:00Z", csv_sample(), key="restart")
+        job = await_job(client, response)
     with TestClient(create_app(test_settings)) as restarted:
         assert restarted.get(f"/api/v1/jobs/{job['id']}").json() == job
         retry = submit_import(restarted, "2026-11-01T01:00:00Z", csv_sample(), key="restart")
@@ -1295,3 +1296,63 @@ def test_v1_publication_reads_and_replaces_legacy_date_aliases(client, test_sett
     assert [(row["date"], row["views"], row["new_qualified_buyers"]) for row in items] == [
         ("2026-11-02", None, 4), ("2026-11-03", None, 0),
     ]
+
+
+def test_second_app_cannot_recover_a_live_job_and_db_reopens_after_shutdown(test_settings):
+    from threading import Event
+
+    from app.adapters.openai_copywriter import LocalTemplateCopywriter
+
+    entered, proceed = Event(), Event()
+
+    class WaitingCopywriter:
+        def generate(self, payload):
+            entered.set()
+            assert proceed.wait(5)
+            return LocalTemplateCopywriter().generate(payload)
+
+    alias_path = test_settings.db_path.parent / ".." / test_settings.db_path.parent.name / test_settings.db_path.name
+    same_db = test_settings.model_copy(update={"db_path": alias_path})
+    with TestClient(create_app(test_settings, copywriter=WaitingCopywriter())) as client:
+        root = draft_model(client)
+        offer_id = client.put(f"{root}/offer", json=OFFER).json()["offer_revision_id"]
+        response = client.post(f"{root}/drafts", json={"offer_revision_id": offer_id})
+        try:
+            assert response.status_code == 202 and entered.wait(5)
+            with pytest.raises(RuntimeError, match="already in use"):
+                with TestClient(create_app(same_db)):
+                    pass
+            job_id = response.json()["job_id"]
+            assert client.get(f"/api/v1/jobs/{job_id}").json()["status"] == "running"
+        finally:
+            proceed.set()
+        await_job(client, response)
+
+    with TestClient(create_app(same_db)) as reopened:
+        assert reopened.get(f"/api/v1/jobs/{job_id}").json()["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("field,invalid_url", [
+    ("listing_url", "mailto:seller@example.test"),
+    ("listing_url", "javascript:alert(1)"),
+    ("listing_url", "https://example.test:invalid/item"),
+    ("cover_url", "https://example.test:65536/cover"),
+    ("cover_url", "https://example.test:/cover"),
+    ("cover_url", " https://example.test/cover"),
+    ("cover_url", "https://example.test/back\\slash"),
+    ("cover_url", "https://user:password@example.test/cover"),
+])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_import_rejects_unsafe_listing_and_cover_urls(client, field, invalid_url, legacy):
+    import json
+
+    url_field = "url" if legacy else "listing_url"
+    row = {"item_id": "invalid-url", "title": "Example", url_field: "https://example.test/item"}
+    row[url_field if field == "listing_url" else field] = invalid_url
+    if legacy:
+        response = client.post("/api/samples/import-json-body", json={"items": [row]})
+        assert response.status_code == 422
+    else:
+        response = submit_import(client, "2026-11-01T01:00:00Z", json.dumps([row]).encode(), extension="json")
+        assert await_job(client, response, expected="failed")["error"]["code"] == "invalid_import"
+    assert client.get("/api/products/invalid-url/history").json() == []
