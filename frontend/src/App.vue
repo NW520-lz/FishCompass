@@ -1,18 +1,38 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { RouterLink, RouterView, useRoute } from 'vue-router';
 import { Compass, SlidersHorizontal, FileEdit, AlertTriangle, CheckCircle2, Clock } from 'lucide-vue-next';
 import { api } from '@/api/client';
 import { useToast } from '@/composables/useToast';
-import type { CollectionStatus } from '@/types/api';
+import { datasetLabel, formatUtcDisplay, runStatusMeta } from '@/utils/format';
+import type { CaptureScheduleV1, OpportunityBoardV1 } from '@/types/api';
 
 const route = useRoute();
 const { toasts, dismiss } = useToast();
-const status = ref<CollectionStatus | null>(null);
+const activeBoard = ref<OpportunityBoardV1 | null>(null);
+const schedule = ref<CaptureScheduleV1 | null>(null);
+
+const latestAttempt = computed(() => activeBoard.value?.latest_attempt ?? null);
+const isAttemptFailure = computed(
+  () => latestAttempt.value?.status === 'failed' || latestAttempt.value?.status === 'interrupted'
+);
+const isAttemptPartial = computed(() => latestAttempt.value?.status === 'partial');
 
 async function refreshGlobalStatus() {
   try {
-    status.value = await api.getCollectionStatus();
+    const [marketBoard, demoBoard, scheduleRes] = await Promise.all([
+      api.getOpportunitiesV1('market'),
+      api.getOpportunitiesV1('demo'),
+      api.getCaptureScheduleV1(),
+    ]);
+    if (marketBoard.run || marketBoard.latest_attempt) {
+      activeBoard.value = marketBoard;
+    } else if (demoBoard.run || demoBoard.latest_attempt) {
+      activeBoard.value = demoBoard;
+    } else {
+      activeBoard.value = marketBoard;
+    }
+    schedule.value = scheduleRes;
   } catch {
     // Keep non-blocking
   }
@@ -53,20 +73,48 @@ onMounted(() => {
 
       <RouterLink to="/models?tab=collection" class="sidebar-status">
         <div class="status-title-row">
-          <AlertTriangle v-if="status?.latest_failed" :size="14" class="icon-danger" />
-          <Clock v-else-if="status?.is_stale" :size="14" class="icon-warning" />
+          <AlertTriangle v-if="isAttemptFailure" :size="14" class="icon-danger" />
+          <Clock
+            v-else-if="!activeBoard || activeBoard.data_status === 'stale' || activeBoard.data_status === 'empty'"
+            :size="14"
+            class="icon-warning"
+          />
           <CheckCircle2 v-else :size="14" class="icon-success" />
           <strong>采集状态</strong>
         </div>
-        <div v-if="status?.last_success_run" class="status-meta">
-          <div>最近成功：{{ status.last_success_run.finished_at.slice(0, 16).replace('T', ' ') }}</div>
+
+        <div v-if="activeBoard?.run" class="status-meta">
+          <div>最近完整批次：{{ formatUtcDisplay(activeBoard.run.observed_at) }}</div>
           <div class="row-wrap" style="margin-top: 4px">
-            <span class="badge badge-neutral">#{{ status.last_success_run.id }}</span>
-            <span v-if="status.last_success_run.is_demo" class="badge badge-demo">演示样本</span>
-            <span v-if="status.latest_failed" class="badge badge-danger">最近尝试失败</span>
+            <span class="badge badge-neutral">#{{ activeBoard.run.id }}</span>
+            <span
+              class="badge"
+              :class="activeBoard.run.dataset === 'demo' ? 'badge-demo' : 'badge-neutral'"
+            >
+              {{ datasetLabel(activeBoard.run.dataset) }}
+            </span>
+            <span v-if="activeBoard.data_status === 'stale'" class="badge badge-warning">
+              数据待更新
+            </span>
+            <span
+              v-if="latestAttempt && (isAttemptFailure || isAttemptPartial)"
+              class="badge"
+              :class="isAttemptFailure ? 'badge-danger' : 'badge-warning'"
+            >
+              最近尝试{{ runStatusMeta(latestAttempt.status).label }}
+            </span>
           </div>
         </div>
-        <div v-else class="status-meta">尚无成功采集，点击导入或加载演示数据</div>
+
+        <div v-else-if="latestAttempt" class="status-meta">
+          尚无完整批次 · 最近尝试 #{{ latestAttempt.id }}（{{ runStatusMeta(latestAttempt.status).label }}）
+        </div>
+
+        <div v-else class="status-meta">尚无成功采集，点击导入或执行采集</div>
+
+        <div v-if="schedule?.enabled && schedule.next_run_at" class="status-meta status-next">
+          下次定时：{{ formatUtcDisplay(schedule.next_run_at) }}
+        </div>
       </RouterLink>
     </aside>
 
@@ -196,6 +244,13 @@ onMounted(() => {
 .status-meta {
   color: var(--muted);
   line-height: 1.45;
+}
+
+.status-next {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
 }
 
 .icon-success {

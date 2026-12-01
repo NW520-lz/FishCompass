@@ -59,10 +59,66 @@ export interface CaptureRunV1 {
   observed_at: string;
   covered_keywords: string[];
   coverage_complete: boolean;
+  failed_keywords: string[];
   status: 'running' | 'succeeded' | 'partial' | 'failed' | 'interrupted';
   observation_count: number;
   started_at: string;
   finished_at: string | null;
+}
+
+export type OpportunityReasonCodeV1 =
+  | 'no_batch'
+  | 'no_match'
+  | 'insufficient_samples'
+  | 'low_demand';
+
+export type OpportunityDataStatusV1 = 'current' | 'stale' | 'empty';
+
+export interface OpportunityEntryV1 {
+  model_id: string;
+  name: string;
+  category: ModelCategoryV1 | 'other';
+  integration_status: IntegrationStatus;
+  sample_item_count: number;
+  valid_sample_count: number;
+  seller_count: number;
+  want_total: number | null;
+  mean_want_count: number | null;
+  price_range_fen: [number, number] | null;
+  reason_codes: OpportunityReasonCodeV1[];
+}
+
+export interface OpportunityBoardV1 {
+  run: CaptureRunV1 | null;
+  latest_attempt: CaptureRunV1 | null;
+  data_status: OpportunityDataStatusV1;
+  ranked: OpportunityEntryV1[];
+  watching: OpportunityEntryV1[];
+}
+
+export interface CaptureSourceV1 {
+  id: string;
+  name: string;
+  dataset: Dataset;
+  available: boolean;
+  unavailable_reason: string | null;
+}
+
+export interface CaptureScheduleV1 {
+  enabled: boolean;
+  source_id: string;
+  timezone: string;
+  local_time: string;
+  next_run_at: string | null;
+  latest_success_at: string | null;
+  latest_failure_at: string | null;
+}
+
+export interface CaptureScheduleUpdateV1 {
+  enabled: boolean;
+  source_id: string;
+  timezone: string;
+  local_time: string;
 }
 
 export interface ObservationV1 {

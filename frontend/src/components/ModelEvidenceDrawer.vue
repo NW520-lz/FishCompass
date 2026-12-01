@@ -1,14 +1,25 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { X, ExternalLink, History, ArrowRight } from 'lucide-vue-next';
 import { useRouter } from 'vue-router';
 import { api } from '@/api/client';
-import type { ModelSamplesResponse, ProductObservation } from '@/types/api';
+import {
+  datasetLabel,
+  fenToYuan,
+  formatApiError,
+  formatUtcDisplay,
+  integrationLabel,
+  summarizeEvidenceObservations,
+} from '@/utils/format';
+import type { CaptureRunV1, Dataset, ModelV1, ObservationV1 } from '@/types/api';
 import MetricValue from '@/components/MetricValue.vue';
 
 const props = defineProps<{
-  modelId: number | null;
-  runId?: number | null;
+  modelId: string | null;
+  runId: string | null;
+  dataset: Dataset;
+  model?: ModelV1 | null;
+  run?: CaptureRunV1 | null;
 }>();
 
 const emit = defineEmits<{
@@ -17,56 +28,104 @@ const emit = defineEmits<{
 
 const router = useRouter();
 const loading = ref(false);
+const loadingMore = ref(false);
 const error = ref('');
-const detail = ref<ModelSamplesResponse | null>(null);
+const resolvedModel = ref<ModelV1 | null>(null);
+const items = ref<ObservationV1[]>([]);
+const nextCursor = ref<string | null>(null);
 const expandedItemId = ref<string | null>(null);
-const historyByItem = ref<Record<string, ProductObservation[]>>({});
+const historyByItem = ref<Record<string, ObservationV1[]>>({});
 const historyLoading = ref(false);
+
+const activeModel = computed(() => props.model ?? resolvedModel.value);
+const insights = computed(() => summarizeEvidenceObservations(items.value));
 
 async function fetchDetail() {
   if (!props.modelId) {
-    detail.value = null;
+    items.value = [];
+    nextCursor.value = null;
+    resolvedModel.value = null;
+    error.value = '';
     return;
   }
   loading.value = true;
   error.value = '';
   expandedItemId.value = null;
+  items.value = [];
+  nextCursor.value = null;
+  historyByItem.value = {};
   try {
-    detail.value = await api.getModelSamples(props.modelId, props.runId);
+    const modelPromise = props.model
+      ? Promise.resolve(props.model)
+      : api.getModelsV1().then((res) => res.items.find((m) => m.id === props.modelId) ?? null);
+    const evidencePromise = api.getModelEvidenceV1(props.modelId, {
+      run_id: props.runId || undefined,
+      dataset: props.dataset,
+      limit: 50,
+    });
+    const [foundModel, page] = await Promise.all([modelPromise, evidencePromise]);
+    resolvedModel.value = foundModel;
+    items.value = page.items;
+    nextCursor.value = page.next_cursor;
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '加载模型样本失败';
+    error.value = formatApiError(err, '加载模型固定证据失败');
   } finally {
     loading.value = false;
   }
 }
 
+async function loadMore() {
+  if (!props.modelId || !nextCursor.value || loadingMore.value) return;
+  loadingMore.value = true;
+  try {
+    const page = await api.getModelEvidenceV1(props.modelId, {
+      run_id: props.runId || undefined,
+      dataset: props.dataset,
+      limit: 50,
+      cursor: nextCursor.value,
+    });
+    items.value = [...items.value, ...page.items];
+    nextCursor.value = page.next_cursor;
+  } catch (err) {
+    error.value = formatApiError(err, '加载更多证据失败');
+  } finally {
+    loadingMore.value = false;
+  }
+}
+
 watch(
-  () => [props.modelId, props.runId],
+  () => [props.modelId, props.runId, props.dataset],
   () => {
     void fetchDetail();
   },
   { immediate: true }
 );
 
-async function toggleHistory(itemId: string) {
-  if (expandedItemId.value === itemId) {
+async function toggleHistory(obs: ObservationV1) {
+  if (expandedItemId.value === obs.item_id) {
     expandedItemId.value = null;
     return;
   }
-  expandedItemId.value = itemId;
-  if (!historyByItem.value[itemId]) {
+  expandedItemId.value = obs.item_id;
+  if (!historyByItem.value[obs.item_id]) {
     historyLoading.value = true;
     try {
-      historyByItem.value[itemId] = await api.getProductHistory(itemId);
+      const res = await api.getObservationsV1({
+        item_id: obs.item_id,
+        dataset: obs.dataset,
+      });
+      historyByItem.value[obs.item_id] = res.items;
+    } catch (err) {
+      error.value = formatApiError(err, '加载跨批次历史失败');
     } finally {
       historyLoading.value = false;
     }
   }
 }
 
-function goToDrafts(modelId: number) {
+function goToDrafts(modelId: string) {
   emit('close');
-  void router.push({ path: '/drafts', query: { modelId: String(modelId) } });
+  void router.push({ path: '/drafts', query: { modelId } });
 }
 </script>
 
@@ -76,18 +135,22 @@ function goToDrafts(modelId: number) {
       <div class="drawer-head">
         <div>
           <div class="row-wrap">
-            <h2 class="drawer-title">{{ detail?.model.name || '加载中...' }}</h2>
+            <h2 class="drawer-title">{{ activeModel?.name || '加载中...' }}</h2>
             <span
-              v-if="detail"
+              v-if="activeModel"
               class="badge"
-              :class="detail.model.is_integrated ? 'badge-success' : 'badge-neutral'"
+              :class="activeModel.integration_status === 'connected' ? 'badge-success' : 'badge-neutral'"
             >
-              {{ detail.model.is_integrated ? '我方已接入' : '未接入（观察中）' }}
+              {{
+                activeModel.integration_status === 'connected'
+                  ? `我方${integrationLabel(activeModel.integration_status)}`
+                  : '未接入（观察中）'
+              }}
             </span>
           </div>
-          <p v-if="detail" class="drawer-sub">
-            别名：{{ detail.model.aliases.join(' / ') || '无' }} ｜ 监控词：{{
-              detail.model.keywords.join(' / ') || '无'
+          <p v-if="activeModel" class="drawer-sub">
+            别名（识别用）：{{ activeModel.aliases.join(' / ') || '无' }} ｜ 搜索词（采样用）：{{
+              activeModel.keywords.join(' / ') || '无'
             }}
           </p>
         </div>
@@ -98,41 +161,39 @@ function goToDrafts(modelId: number) {
 
       <div class="drawer-body">
         <div v-if="loading" class="panel-body">正在加载同行样本与拆解数据...</div>
-        <div v-else-if="error" class="banner banner-danger">{{ error }}</div>
-        <template v-else-if="detail">
+        <div v-else-if="error && !items.length" class="banner banner-danger">{{ error }}</div>
+        <template v-else>
+          <div v-if="error" class="banner banner-danger">{{ error }}</div>
+
           <section class="panel-subtle panel-body stack-sm">
             <div class="row-wrap" style="justify-content: space-between">
-              <strong style="font-size: 13px">同行关键词、卖点与价格带（样本统计）</strong>
+              <strong style="font-size: 13px">同行关键词、价格带与数据完整度（已加载样本）</strong>
               <button
+                v-if="modelId"
                 type="button"
                 class="btn btn-primary btn-sm"
-                @click="goToDrafts(detail.model.id)"
+                @click="goToDrafts(modelId)"
               >
                 去生成 / 编辑上架草稿
                 <ArrowRight :size="14" />
               </button>
             </div>
             <div class="row-wrap">
-              <span class="meta-label">高频词：</span>
-              <span v-for="kw in detail.insights.top_keywords" :key="kw" class="badge badge-neutral">
+              <span class="meta-label">标题高频词：</span>
+              <span v-for="kw in insights.topKeywords" :key="kw" class="badge badge-neutral">
                 {{ kw }}
               </span>
-              <span v-if="!detail.insights.top_keywords.length" class="muted-text">暂无</span>
+              <span v-if="!insights.topKeywords.length" class="muted-text">暂无</span>
             </div>
-            <div class="row-wrap">
-              <span class="meta-label">常见卖点：</span>
-              <span
-                v-for="sp in detail.insights.selling_points"
-                :key="sp"
-                class="badge badge-info"
-              >
-                {{ sp }}
-              </span>
-              <span v-if="!detail.insights.selling_points.length" class="muted-text">暂无明显卖点词</span>
+            <div class="row-wrap" style="font-size: 12px">
+              <span class="meta-label">缺失字段统计：</span>
+              <span class="badge badge-neutral">缺卖家 {{ insights.missingSellerCount }}</span>
+              <span class="badge badge-neutral">缺想要 {{ insights.missingWantCount }}</span>
+              <span class="badge badge-neutral">缺标价 {{ insights.missingPriceCount }}</span>
             </div>
             <div class="price-band-grid">
               <div
-                v-for="band in detail.insights.price_bands"
+                v-for="band in insights.priceBands"
                 :key="band.band"
                 class="band-cell"
               >
@@ -145,23 +206,35 @@ function goToDrafts(modelId: number) {
           <section class="stack-sm">
             <div class="row-wrap" style="justify-content: space-between">
               <strong style="font-size: 13px">
-                去重匹配样本（共 {{ detail.samples.length }} 条，同一商品跨词仅计 1 次）
+                固定批次归类样本（已加载 {{ items.length }} 条，同一商品跨词仅计 1 次）
               </strong>
-              <span v-if="detail.run" class="badge badge-neutral">
-                批次 #{{ detail.run.id }} · {{ detail.run.source }}
-              </span>
+              <div class="row-wrap">
+                <span
+                  class="badge"
+                  :class="props.dataset === 'demo' ? 'badge-demo' : 'badge-neutral'"
+                >
+                  {{ datasetLabel(props.dataset) }}
+                </span>
+                <span v-if="props.run" class="badge badge-neutral">
+                  批次 #{{ props.run.id }} · {{ props.run.source_name }} ·
+                  {{ formatUtcDisplay(props.run.observed_at) }}
+                </span>
+                <span v-else-if="props.runId" class="badge badge-neutral">
+                  批次 #{{ props.runId }}
+                </span>
+              </div>
             </div>
 
-            <div v-if="!detail.samples.length" class="empty-state">
-              <h3>当前采集批次未匹配到样本</h3>
-              <p>可到「模型与采集设置」补充别名/搜索词，或导入新样本。</p>
+            <div v-if="!items.length" class="empty-state">
+              <h3>当前固定批次未匹配到样本</h3>
+              <p>可到「模型与采集设置」补充别名，或导入/采集新的样本批次。</p>
             </div>
 
             <div v-else class="panel table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>商品与匹配词</th>
+                    <th>商品与 ID</th>
                     <th>卖家</th>
                     <th class="num-col">标价</th>
                     <th class="num-col">想要人数</th>
@@ -170,35 +243,32 @@ function goToDrafts(modelId: number) {
                   </tr>
                 </thead>
                 <tbody>
-                  <template v-for="item in detail.samples" :key="item.item_id">
+                  <template v-for="item in items" :key="item.id">
                     <tr>
                       <td>
                         <div class="sample-title-row">
-                          <a :href="item.url" target="_blank" rel="noopener noreferrer" class="sample-link">
+                          <a
+                            :href="item.listing_url"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="sample-link"
+                          >
                             {{ item.title }}
                             <ExternalLink :size="12" />
                           </a>
-                          <span v-if="item.is_demo" class="badge badge-demo">演示</span>
+                          <span v-if="item.dataset === 'demo'" class="badge badge-demo">演示</span>
                         </div>
                         <div class="row-wrap" style="margin-top: 4px">
                           <span class="mono">{{ item.item_id }}</span>
-                          <span
-                            v-for="mk in item.matched_keywords"
-                            :key="mk"
-                            class="badge badge-neutral"
-                          >
-                            {{ mk }}
-                          </span>
+                          <span class="badge badge-neutral">{{ item.source_name }}</span>
                         </div>
                       </td>
                       <td>
-                        <span v-if="item.seller_id">
-                          {{ item.seller_name || item.seller_id }}
-                        </span>
+                        <span v-if="item.seller_id" class="mono">{{ item.seller_id }}</span>
                         <MetricValue v-else :value="null" missing-label="卖家缺失" />
                       </td>
                       <td class="num-col">
-                        <MetricValue :value="item.price" kind="price" />
+                        <MetricValue :value="fenToYuan(item.price_fen)" kind="price" />
                       </td>
                       <td class="num-col">
                         <MetricValue :value="item.want_count" kind="count" />
@@ -210,7 +280,7 @@ function goToDrafts(modelId: number) {
                         <button
                           type="button"
                           class="btn btn-ghost btn-sm"
-                          @click="toggleHistory(item.item_id)"
+                          @click="toggleHistory(item)"
                         >
                           <History :size="14" />
                           {{ expandedItemId === item.item_id ? '收起' : '快照' }}
@@ -221,17 +291,32 @@ function goToDrafts(modelId: number) {
                       <td colspan="6" class="history-cell">
                         <div v-if="historyLoading && !historyByItem[item.item_id]">加载历史中...</div>
                         <div v-else class="stack-sm">
-                          <strong style="font-size: 12px">历史观察快照（{{ item.item_id }}）</strong>
+                          <strong style="font-size: 12px">
+                            跨批次历史观察（{{ item.item_id }}）
+                          </strong>
                           <div
                             v-for="snap in historyByItem[item.item_id] || []"
                             :key="snap.id"
                             class="history-row"
                           >
-                            <span class="mono">{{ snap.observed_at.slice(0, 19).replace('T', ' ') }}</span>
-                            <span>标价：<MetricValue :value="snap.price" kind="price" /></span>
+                            <span class="mono">{{ formatUtcDisplay(snap.observed_at) }}</span>
+                            <span class="mono">批次 #{{ snap.run_id }}</span>
+                            <span>标价：<MetricValue :value="fenToYuan(snap.price_fen)" kind="price" /></span>
                             <span>想要：<MetricValue :value="snap.want_count" /></span>
                             <span>浏览：<MetricValue :value="snap.view_count" /></span>
-                            <span class="badge badge-neutral">{{ snap.source }}</span>
+                            <span class="badge badge-neutral">{{ snap.source_name }}</span>
+                            <span v-if="snap.description" class="muted-text">{{ snap.description }}</span>
+                            <a
+                              v-if="snap.cover_url"
+                              :href="snap.cover_url"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              封面
+                            </a>
+                            <a :href="snap.listing_url" target="_blank" rel="noopener noreferrer">
+                              原链接
+                            </a>
                           </div>
                         </div>
                       </td>
@@ -239,6 +324,17 @@ function goToDrafts(modelId: number) {
                   </template>
                 </tbody>
               </table>
+
+              <div v-if="nextCursor" class="panel-body" style="border-top: 1px solid var(--border)">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="loadingMore"
+                  @click="loadMore"
+                >
+                  {{ loadingMore ? '加载中...' : '加载更多证据' }}
+                </button>
+              </div>
             </div>
           </section>
         </template>

@@ -1,6 +1,9 @@
 import type {
   AiSettings,
   CaptureRunV1,
+  CaptureScheduleUpdateV1,
+  CaptureScheduleV1,
+  CaptureSourceV1,
   CollectionRun,
   CollectionSettings,
   CollectionStatus,
@@ -18,6 +21,7 @@ import type {
   MonitoredModel,
   ObservationV1,
   OpportunityBoard,
+  OpportunityBoardV1,
   ProductObservation,
   ProductSummary,
   PublishedListing,
@@ -202,6 +206,41 @@ export const api = {
 
   getJobV1<TResult = { run_id?: string }>(jobId: string): Promise<V1Job<TResult>> {
     return requestV1(`/jobs/${encodeURIComponent(jobId)}`);
+  },
+
+  getOpportunitiesV1(dataset: Dataset = 'market'): Promise<OpportunityBoardV1> {
+    return requestV1(`/opportunities?dataset=${encodeURIComponent(dataset)}`);
+  },
+
+  getCaptureSourcesV1(): Promise<{ items: CaptureSourceV1[] }> {
+    return requestV1('/capture-sources');
+  },
+
+  getCaptureScheduleV1(): Promise<CaptureScheduleV1> {
+    return requestV1('/capture-schedule');
+  },
+
+  updateCaptureScheduleV1(payload: CaptureScheduleUpdateV1): Promise<CaptureScheduleV1> {
+    return requestV1('/capture-schedule', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  triggerCaptureRunV1(payload: {
+    source_id: string;
+    idempotencyKey?: string;
+  }): Promise<{ job_id: string }> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (payload.idempotencyKey && payload.idempotencyKey.trim()) {
+      headers['Idempotency-Key'] = payload.idempotencyKey.trim();
+    }
+    return requestV1('/capture-runs', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ source_id: payload.source_id }),
+    });
   },
 
   getCaptureRunsV1(dataset: Dataset = 'market'): Promise<{ items: CaptureRunV1[] }> {
@@ -423,3 +462,26 @@ export const api = {
     });
   },
 };
+
+export async function pollJobV1<TResult = { run_id?: string }>(
+  jobId: string,
+  options: {
+    timeoutMs?: number;
+    intervalMs?: number;
+    onUpdate?: (job: V1Job<TResult>) => void;
+  } = {}
+): Promise<V1Job<TResult>> {
+  const timeoutMs = options.timeoutMs ?? 15000;
+  const intervalMs = options.intervalMs ?? 100;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const job = await api.getJobV1<TResult>(jobId);
+    options.onUpdate?.(job);
+    if (job.status === 'succeeded' || job.status === 'failed') {
+      return job;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, intervalMs));
+  }
+  throw new Error('任务执行超时，请刷新后查看运行记录');
+}

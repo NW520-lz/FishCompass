@@ -2,7 +2,6 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
-  AlertTriangle,
   CalendarClock,
   CheckCircle2,
   ChevronDown,
@@ -16,11 +15,23 @@ import {
   Trash2,
   Upload,
 } from 'lucide-vue-next';
-import { ApiError, api } from '@/api/client';
+import { api, pollJobV1 } from '@/api/client';
 import { useToast } from '@/composables/useToast';
+import {
+  categoryLabel,
+  datasetLabel,
+  fenToYuan,
+  formatApiError,
+  formatUtcDisplay,
+  integrationLabel,
+  jobStatusMeta,
+  runStatusMeta,
+} from '@/utils/format';
 import type {
   CaptureRunV1,
-  CollectionSettings,
+  CaptureScheduleUpdateV1,
+  CaptureScheduleV1,
+  CaptureSourceV1,
   Dataset,
   IntegrationStatus,
   ModelCategoryV1,
@@ -61,26 +72,6 @@ function setTab(tab: TabKey) {
   if (tab === 'models') {
     void refreshModelsTab();
   }
-}
-
-function formatApiError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError && err.fields && Object.keys(err.fields).length) {
-    const detail = Object.entries(err.fields)
-      .map(([k, v]) => `${k}: ${String(v)}`)
-      .join('；');
-    return `${err.message}（${detail}）`;
-  }
-  return err instanceof Error ? err.message : fallback;
-}
-
-function categoryLabel(category: ModelV1['category']): string {
-  if (category === 'llm') return '大模型';
-  if (category === 'video_generation') return '视频生成';
-  return '其他';
-}
-
-function integrationLabel(status: IntegrationStatus): string {
-  return status === 'connected' ? '已接入' : '未接入';
 }
 
 // --- Models State ---
@@ -373,52 +364,17 @@ function toLocalDateTimeInput(date = new Date()): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function formatUtcDisplay(iso: string | null): string {
-  if (!iso) return '—';
-  return `${iso.slice(0, 19).replace('T', ' ')} UTC`;
-}
+const KNOWN_TIMEZONES = ['Asia/Shanghai', 'UTC', 'America/Chicago'];
 
-function fenToYuan(fen: number | null): number | null {
-  return fen === null ? null : fen / 100;
-}
-
-function runStatusMeta(status: CaptureRunV1['status']): { label: string; cls: string } {
-  switch (status) {
-    case 'succeeded':
-      return { label: '完整成功', cls: 'badge-success' };
-    case 'partial':
-      return { label: '部分样本', cls: 'badge-warning' };
-    case 'running':
-      return { label: '运行中', cls: 'badge-info' };
-    case 'interrupted':
-      return { label: '已中断', cls: 'badge-neutral' };
-    default:
-      return { label: '失败', cls: 'badge-danger' };
-  }
-}
-
-function jobStatusMeta(status: V1Job['status']): { label: string; cls: string } {
-  switch (status) {
-    case 'succeeded':
-      return { label: '已完成', cls: 'badge-success' };
-    case 'failed':
-      return { label: '失败', cls: 'badge-danger' };
-    case 'running':
-      return { label: '处理中', cls: 'badge-info' };
-    default:
-      return { label: '排队中', cls: 'badge-neutral' };
-  }
-}
-
-const schedule = reactive({
+const captureSources = ref<CaptureSourceV1[]>([]);
+const schedule = reactive<CaptureScheduleUpdateV1>({
   enabled: false,
-  daily_time: '09:00',
+  source_id: 'offline-day1',
   timezone: 'Asia/Shanghai',
-  adapter_type: 'offline_fixture',
-  active_fixture: 'offline_day1.json',
-  stale_hours: 26,
+  local_time: '09:00',
 });
-const scheduleMeta = ref<CollectionSettings | null>(null);
+const scheduleMeta = ref<CaptureScheduleV1 | null>(null);
+const captureJob = ref<V1Job<{ run_id?: string }> | null>(null);
 const activeDataset = ref<Dataset>('market');
 const runs = ref<CaptureRunV1[]>([]);
 const importDataset = ref<Dataset>('market');
@@ -431,18 +387,26 @@ const fileInputRef = ref<HTMLInputElement | null>(null);
 const importJob = ref<V1Job<{ run_id?: string }> | null>(null);
 const busyCollection = ref(false);
 
+const timezoneOptions = computed(() => {
+  const tz = schedule.timezone.trim();
+  if (tz && !KNOWN_TIMEZONES.includes(tz)) {
+    return [tz, ...KNOWN_TIMEZONES];
+  }
+  return KNOWN_TIMEZONES;
+});
+
 async function loadCollectionTab() {
-  const [settingsRes, runsRes] = await Promise.all([
-    api.getCollectionSettings(),
+  const [sourcesRes, scheduleRes, runsRes] = await Promise.all([
+    api.getCaptureSourcesV1(),
+    api.getCaptureScheduleV1(),
     api.getCaptureRunsV1(activeDataset.value),
   ]);
-  scheduleMeta.value = settingsRes;
-  schedule.enabled = settingsRes.enabled;
-  schedule.daily_time = settingsRes.daily_time;
-  schedule.timezone = settingsRes.timezone;
-  schedule.adapter_type = settingsRes.adapter_type;
-  schedule.active_fixture = settingsRes.active_fixture;
-  schedule.stale_hours = settingsRes.stale_hours;
+  captureSources.value = sourcesRes.items;
+  scheduleMeta.value = scheduleRes;
+  schedule.enabled = scheduleRes.enabled;
+  schedule.source_id = scheduleRes.source_id;
+  schedule.timezone = scheduleRes.timezone;
+  schedule.local_time = scheduleRes.local_time;
   runs.value = runsRes.items;
 }
 
@@ -457,31 +421,47 @@ async function switchDataset(dataset: Dataset) {
 
 async function saveSchedule() {
   try {
-    scheduleMeta.value = await api.updateCollectionSettings({ ...schedule });
+    scheduleMeta.value = await api.updateCaptureScheduleV1({ ...schedule });
     push('采集调度设置已保存', 'success');
+    emit('status-changed');
   } catch (err) {
-    push(err instanceof Error ? err.message : '保存调度设置失败', 'error');
+    push(formatApiError(err, '保存调度设置失败'), 'error');
   }
 }
 
-async function triggerNow(fixtureName: string, simulateFailure = false) {
+async function triggerCapture(source: CaptureSourceV1) {
+  if (!source.available) {
+    push(source.unavailable_reason || '该采集来源当前不可用', 'error');
+    return;
+  }
   busyCollection.value = true;
   try {
-    const res = await api.triggerCollection({
-      fixture_name: fixtureName,
-      simulate_failure: simulateFailure,
+    const { job_id } = await api.triggerCaptureRunV1({ source_id: source.id });
+    captureJob.value = { id: job_id, kind: 'capture', status: 'queued', result: null, error: null };
+    const finished = await pollJobV1<{ run_id?: string }>(job_id, {
+      onUpdate: (job) => {
+        captureJob.value = job;
+      },
     });
-    push(res.message, res.ok ? 'success' : 'error');
-    activeDataset.value = 'demo';
-    selectedRunId.value = res.run ? String(res.run.id) : null;
+    if (finished.status === 'failed') {
+      const msg = finished.error?.message || '执行采集失败';
+      push(msg, 'error');
+      await loadCollectionTab();
+      emit('status-changed');
+      return;
+    }
+    const runId = finished.result?.run_id;
+    push(runId ? `采集完成（批次 #${runId}）` : '采集完成', 'success');
+    activeDataset.value = source.dataset;
+    selectedRunId.value = runId ?? null;
     itemLookupMode.value = false;
-    evidenceDataset.value = 'demo';
-    selectedEvidenceRunId.value = res.run ? String(res.run.id) : '';
+    evidenceDataset.value = source.dataset;
+    selectedEvidenceRunId.value = runId ?? '';
     await Promise.all([loadCollectionTab(), loadProductsTab(), refreshEvidenceRuns(false)]);
     await loadModelEvidence(false);
     emit('status-changed');
   } catch (err) {
-    push(err instanceof Error ? err.message : '执行采集失败', 'error');
+    push(formatApiError(err, '执行采集失败'), 'error');
   } finally {
     busyCollection.value = false;
   }
@@ -495,19 +475,6 @@ function handleFilePick(evt: Event) {
   } else {
     importSourceLabel.value = 'csv_import';
   }
-}
-
-async function pollImportJob(jobId: string): Promise<V1Job<{ run_id?: string }>> {
-  const deadline = Date.now() + 15000;
-  while (Date.now() < deadline) {
-    const job = await api.getJobV1<{ run_id?: string }>(jobId);
-    importJob.value = job;
-    if (job.status === 'succeeded' || job.status === 'failed') {
-      return job;
-    }
-    await new Promise((resolve) => window.setTimeout(resolve, 80));
-  }
-  throw new Error('导入任务超时，请刷新后查看运行记录');
 }
 
 async function handleImportUpload() {
@@ -537,7 +504,11 @@ async function handleImportUpload() {
       coverage_complete: importCoverageComplete.value,
     });
     importJob.value = { id: job_id, kind: 'import', status: 'queued', result: null, error: null };
-    const finished = await pollImportJob(job_id);
+    const finished = await pollJobV1<{ run_id?: string }>(job_id, {
+      onUpdate: (job) => {
+        importJob.value = job;
+      },
+    });
     if (finished.status === 'failed') {
       const msg = finished.error?.message || '导入失败';
       push(msg, 'error');
@@ -1100,43 +1071,48 @@ onMounted(async () => {
               <CalendarClock :size="15" style="vertical-align: -2px; margin-right: 6px" />
               每日定时采集设置
             </h2>
-            <span v-if="scheduleMeta?.next_scheduled_at" class="badge badge-info">
-              下次计划：{{ scheduleMeta.next_scheduled_at.slice(0, 16).replace('T', ' ') }}
+            <span v-if="scheduleMeta?.next_run_at" class="badge badge-info">
+              下次计划：{{ formatUtcDisplay(scheduleMeta.next_run_at) }}
             </span>
           </div>
 
           <label class="check-row">
             <input v-model="schedule.enabled" type="checkbox" />
-            <span>启用本地每日定时采集（离线演示适配器）</span>
+            <span>启用本地每日定时采集（运行期间按设定时区触发）</span>
           </label>
 
           <div class="two-col">
             <div>
-              <label class="field-label">每日执行时间 (HH:MM)</label>
-              <input v-model="schedule.daily_time" type="time" class="input" />
+              <label class="field-label">采集来源</label>
+              <select v-model="schedule.source_id" class="select">
+                <option
+                  v-for="src in captureSources"
+                  :key="src.id"
+                  :value="src.id"
+                  :disabled="!src.available"
+                >
+                  {{ src.name }}（{{ datasetLabel(src.dataset) }}）{{ src.available ? '' : ` - ${src.unavailable_reason || '不可用'}` }}
+                </option>
+              </select>
             </div>
             <div>
-              <label class="field-label">时区</label>
-              <select v-model="schedule.timezone" class="select">
-                <option value="Asia/Shanghai">Asia/Shanghai (北京时间)</option>
-                <option value="UTC">UTC</option>
-                <option value="America/Chicago">America/Chicago</option>
-              </select>
+              <label class="field-label">每日执行时间 (HH:mm)</label>
+              <input v-model="schedule.local_time" type="time" class="input" required />
             </div>
           </div>
 
-          <div class="two-col">
-            <div>
-              <label class="field-label">默认离线样本集</label>
-              <select v-model="schedule.active_fixture" class="select">
-                <option value="offline_day1.json">offline_day1.json（第1天）</option>
-                <option value="offline_day2.json">offline_day2.json（第2天增量）</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label">数据过期提醒阈值（小时）</label>
-              <input v-model.number="schedule.stale_hours" type="number" min="1" max="168" class="input" />
-            </div>
+          <div>
+            <label class="field-label">IANA 时区</label>
+            <select v-model="schedule.timezone" class="select">
+              <option v-for="tz in timezoneOptions" :key="tz" :value="tz">
+                {{ tz === 'Asia/Shanghai' ? 'Asia/Shanghai (北京时间)' : tz }}
+              </option>
+            </select>
+          </div>
+
+          <div v-if="scheduleMeta" class="row-wrap muted-text" style="gap: 14px">
+            <span>最近完整成功：{{ formatUtcDisplay(scheduleMeta.latest_success_at) }}</span>
+            <span>最近失败/不全：{{ formatUtcDisplay(scheduleMeta.latest_failure_at) }}</span>
           </div>
 
           <div class="row-wrap">
@@ -1145,32 +1121,39 @@ onMounted(async () => {
               保存调度配置
             </button>
             <button
+              v-for="src in captureSources"
+              :key="src.id"
               type="button"
               class="btn"
-              :disabled="busyCollection"
-              @click="triggerNow('offline_day1.json')"
+              :disabled="busyCollection || !src.available"
+              :title="src.available ? `触发 ${src.name}` : src.unavailable_reason || '不可用'"
+              @click="triggerCapture(src)"
             >
               <RefreshCw :size="14" />
-              手动触发 Day 1
+              手动采集：{{ src.name }}
+              <span v-if="!src.available" class="badge badge-danger">不可用</span>
             </button>
-            <button
-              type="button"
-              class="btn"
-              :disabled="busyCollection"
-              @click="triggerNow('offline_day2.json')"
-            >
-              <RefreshCw :size="14" />
-              手动触发 Day 2
-            </button>
-            <button
-              type="button"
-              class="btn btn-danger"
-              :disabled="busyCollection"
-              @click="triggerNow(schedule.active_fixture, true)"
-            >
-              <AlertTriangle :size="14" />
-              模拟采集失败
-            </button>
+          </div>
+
+          <div v-if="captureJob" class="panel-subtle panel-body stack-sm">
+            <div class="row-wrap" style="justify-content: space-between">
+              <div class="row-wrap">
+                <strong style="font-size: 12.5px">采集任务</strong>
+                <span class="mono">{{ captureJob.id.slice(0, 12) }}</span>
+              </div>
+              <span class="badge" :class="jobStatusMeta(captureJob.status).cls">
+                {{ jobStatusMeta(captureJob.status).label }}
+              </span>
+            </div>
+            <div v-if="captureJob.status === 'succeeded' && captureJob.result?.run_id" class="muted-text">
+              已完成入库，生成采集批次 <span class="mono">#{{ captureJob.result.run_id }}</span>。
+            </div>
+            <div v-if="captureJob.status === 'failed' && captureJob.error" style="color: var(--status-danger); font-size: 12.5px">
+              {{ captureJob.error.message }}
+              <span v-if="captureJob.error.fields && Object.keys(captureJob.error.fields).length">
+                （{{ Object.entries(captureJob.error.fields).map(([k, v]) => `${k}: ${String(v)}`).join('；') }}）
+              </span>
+            </div>
           </div>
         </form>
 
@@ -1298,6 +1281,13 @@ onMounted(async () => {
                   </div>
                   <div v-if="r.covered_keywords.length" class="muted-text" style="margin-top: 4px">
                     词：{{ r.covered_keywords.join(' / ') }}
+                  </div>
+                  <div
+                    v-if="r.failed_keywords?.length"
+                    class="muted-text"
+                    style="margin-top: 2px; color: var(--status-danger)"
+                  >
+                    失败词：{{ r.failed_keywords.join(' / ') }}
                   </div>
                 </td>
                 <td class="num-col">{{ r.observation_count }}</td>
