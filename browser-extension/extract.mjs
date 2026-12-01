@@ -27,9 +27,10 @@ export function extractVisiblePage() {
     const LOGO_TITLE_RE =
       /^(?:闲鱼|闲鱼网页版|闲鱼首页|goofish|淘宝|二手交易|登录|注册)$/i;
     const NON_PRIMARY_PRICE_ATTR_RE =
-      /(?:origin|original|old[-_]?price|del[-_]?price|strike|line[-_]?through|coupon|discount|voucher|shipping|freight|postage|express|fee)/i;
+      /(?:origin|original|old[-_]?price|del[-_]?price|strike|line[-_]?through|coupon|discount|voucher|shipping|freight|postage|express|(?:service|platform|delivery)[-_]?fee|(?:^|[\s_-])fee(?:$|[\s_-]))/i;
     const NON_PRIMARY_PRICE_PREFIX_RE =
       /(?:原价|划线价|参考价|市场价|吊牌价|运费|邮费|快递|配送费|优惠券|满减|立减|领券|券|减|省|抵|红包|补贴)[ \t]*[:：]?[ \t]*$/;
+    const PRICE_ELEMENT_RE = /(?:^|[\s_-])(?:(?:sale|item|current|goods)[-_]?)?price(?:$|[\s_-])/i;
     const MAIN_CONTAINER_ATTR_RE =
       /(?:item|detail|product|goods|main)[-_]?(?:main|info|detail|container|content)/i;
     const TITLE_ATTR_RE = /(?:title|subject|desc|name)/i;
@@ -179,9 +180,12 @@ export function extractVisiblePage() {
       const ids = new Set();
       const visit = (node) => {
         if (isIgnoredNode(node) || isExcludedContainer(node) ||
-            ['HEADER', 'NAV', 'FOOTER'].includes(node.tagName)) return;
+            ['NAV', 'FOOTER'].includes(node.tagName)) return;
         const explicit = getAttr(node, 'data-seller-id');
         if (/^[a-zA-Z0-9_=-]{1,128}$/.test(explicit || '')) ids.add(explicit);
+        const publicUserId = /seller|shopkeeper|user[-_]?info|user[-_]?avatar|nick/i.test(getMeta(node))
+          && getAttr(node, 'data-user-id');
+        if (/^[a-zA-Z0-9_=-]{1,128}$/.test(publicUserId || '')) ids.add(publicUserId);
         const href = getAttr(node, 'href');
         const linked = href && sellerIdFromUrl(href, pageUrl);
         if (linked) ids.add(linked);
@@ -481,10 +485,31 @@ export function extractVisiblePage() {
       };
     };
 
-    const extractPrice = (root) => {
+    const extractPrice = (root, market = false) => {
+      if (market) {
+        const visible = (node) => {
+          if (isIgnoredNode(node) || isExcludedContainer(node) || isNonPrimaryPriceNode(node)) return null;
+          if (PRICE_ELEMENT_RE.test(getMeta(node))) {
+            const text = collectTextLines(node, { skipNonPrimaryPrice: true }).join('').normalize('NFKC');
+            const amount = text.match(/^\s*[¥￥]?\s*(\d[\d,]*(?:\s*\.\s*\d{1,2})?)\s*(?:元|起)?\s*$/);
+            if (amount) {
+              const price = Number(amount[1].replace(/[,\s]/g, ''));
+              if (Number.isFinite(price)) return { price, evidencePrice: text };
+            }
+          }
+          for (const child of node.children || []) {
+            const found = visible(child);
+            if (found) return found;
+          }
+          return null;
+        };
+        const labelled = visible(root);
+        if (labelled) return labelled;
+      }
       const lines = collectTextLines(root, { skipNonPrimaryPrice: true });
       const priceRe = /[¥￥][ \t]*([\d,]+(?:\.\d{1,2})?)/g;
       for (const line of lines) {
+        if (market && !/^[¥￥]\s*\d[\d,.\s]*\s*(?:元|起)?$/.test(line)) continue;
         priceRe.lastIndex = 0;
         let m;
         while ((m = priceRe.exec(line)) !== null) {
@@ -785,8 +810,10 @@ export function extractVisiblePage() {
           if (ids.size !== 1 || !ids.has(itemId)) break;
           const cardIsSelfContained =
             CARD_ITEM_ATTR_RE.test(getMeta(card)) ||
-            extractPrice(card).price !== null;
-          if (cardIsSelfContained && CARD_LIST_ATTR_RE.test(getMeta(parent))) {
+            extractPrice(card, market).price !== null;
+          const parentIsList = CARD_LIST_ATTR_RE.test(getMeta(parent)) &&
+            (!market || !CARD_ITEM_ATTR_RE.test(getMeta(parent)));
+          if (cardIsSelfContained && parentIsList) {
             break;
           }
           card = parent;
@@ -798,12 +825,12 @@ export function extractVisiblePage() {
       const items = [];
 
       for (const seed of seeds) {
-        if (market && items.length >= 50) break;
+        if (market && items.length >= 120) break;
         if (seenIds.has(seed.itemId)) continue;
 
         const card = resolveCardRoot(seed.node, seed.itemId);
         const title = extractCardTitle(card, seed.itemId, pageUrl.href);
-        const { price, evidencePrice } = extractPrice(card);
+        const { price, evidencePrice } = extractPrice(card, market);
         const { views, wants, evidenceViews, evidenceWants } = extractMetrics(card);
         const statusHint = extractStatusHint(card, title);
         const cardSeller = market ? extractSellerId(card, pageUrl.href) : null;
@@ -867,7 +894,7 @@ export function extractVisiblePage() {
 
       const { container, scope } = findMainContainer(document?.body);
       const title = extractDetailTitle(container);
-      const { price, evidencePrice } = extractPrice(container);
+      const { price, evidencePrice } = extractPrice(container, true);
       const { views, wants, evidenceViews, evidenceWants } = extractMetrics(container);
 
       return {

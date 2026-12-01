@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { extractVisibleListing, extractVisiblePage } from '../extract.mjs';
+import { detailQueue } from '../market.mjs';
 
 const BLOCK_TAGS = new Set([
   'DIV', 'SECTION', 'ARTICLE', 'MAIN', 'HEADER', 'FOOTER', 'NAV',
@@ -509,6 +510,29 @@ test('public search and seller pages read visible listings without mixing recomm
   assert.equal(runSerialized('https://www.goofish.com/personal', cards).page_type, 'my_listings');
   assert.equal(runSerialized('https://www.goofish.com/search?q=Seedance',
     makeDoc(el('body', {}, ['非法访问']))).code, 'access_gate');
+});
+
+test('public card reads a visible price element and does not use a price inside the title', () => {
+  const body = el('body', {}, [el('main', {}, [
+    el('article', { className: 'feeds-card' }, [
+      el('a', { href: '/item?id=501' }, [el('h2', {}, ['Seedance ¥1体验'])]),
+      el('span', { className: 'price--ab12' }, ['8.90']),
+      el('span', { className: 'seller-info', dataset: { userId: 'public_shop' } }, ['公开卖家']),
+    ]),
+    el('article', { className: 'feeds-card' }, [
+      el('a', { href: '/item?id=502' }, [el('h2', {}, ['Seedance ¥1教程'])]),
+      el('span', { className: 'shipping-price' }, ['¥20.00']),
+    ]),
+  ])]);
+  const { items } = runSerialized('https://www.goofish.com/search?q=Seedance', makeDoc(body));
+  assert.deepEqual(items.map(({ price, seller_id }) => [price, seller_id]), [[8.9, 'public_shop'], [null, null]]);
+});
+
+test('detail queue revisits popular items and rotates the remaining attempts across cards', () => {
+  const cards = ['101', '102', '103', '104'].map((item_id) => ({ item_id, wants: null }));
+  const known = [{ item_id: '101', want_count: 100 }, { item_id: '102', want_count: 3 }];
+  const selected = detailQueue(cards, known, 2, { 102: 11, 103: 10 });
+  assert.deepEqual(selected.map((item) => item.item_id), ['101', '104']);
 });
 
 test('direct invocation also works identically to serialized invocation', () => {

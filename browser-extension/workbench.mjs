@@ -363,9 +363,10 @@ export function createWorkbenchClient(apiBase = DEFAULT_API_BASE, fetchImpl = gl
         signal: AbortSignal.timeout(12_000),
       });
     },
-    marketOpportunities({ source = '', sort = 'trending', limit = 30 } = {}) {
+    marketOpportunities({ source = '', sort = 'trending', limit = 30, offset = 0 } = {}) {
       const query = new URLSearchParams({ sort, limit });
       if (source) query.set('source', source);
+      if (offset) query.set('offset', offset);
       return requestJson(`/api/v1/browser-market/opportunities?${query}`, { signal: AbortSignal.timeout(12_000) });
     },
     getModelOffer(modelId) {

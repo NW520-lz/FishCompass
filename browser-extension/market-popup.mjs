@@ -10,6 +10,7 @@ const enabled = find('market-enabled');
 const sources = find('market-source');
 const sort = find('market-sort');
 const board = find('market-board');
+const more = find('market-more');
 const scanStatus = find('market-scan-status');
 const boardStatus = find('market-board-status');
 const current = find('market-current');
@@ -132,9 +133,11 @@ function renderOpportunity(item) {
     node('p', `${price} · ${wants}${views}${delta}`, 'market-metrics'),
     node('p', `首见 ${formatter.format(new Date(item.first_seen_at))} · 采样 ${formatter.format(new Date(item.observed_at))}`, 'market-meta'),
   );
-  if (item.want_observed_at && item.want_observed_at !== item.observed_at) {
-    row.append(node('p', `想要数观测于 ${formatter.format(new Date(item.want_observed_at))}`, 'market-meta'));
-  }
+  const earlier = [
+    ['标价', item.price_observed_at], ['想要数', item.want_observed_at], ['浏览量', item.view_observed_at],
+  ].filter(([, at]) => at && at !== item.observed_at);
+  if (earlier.length) row.append(node('p', earlier.map(([name, at]) =>
+    `${name}观测于 ${formatter.format(new Date(at))}`).join(' · '), 'market-meta'));
 
   const actions = node('div', '', 'market-actions');
   const feedback = node('p', '', 'inline-note');
@@ -164,12 +167,19 @@ function renderOpportunity(item) {
   return row;
 }
 
-async function refreshBoard() {
+async function refreshBoard({ append = false } = {}) {
   const version = ++refreshVersion;
   const selected = sources.value;
+  const offset = append ? board.children.length : 0;
   boardStatus.textContent = '正在读取榜单…';
+  more.hidden = true;
   try {
-    const data = await (await client()).marketOpportunities({ source: selected, sort: sort.value, limit: 15 });
+    const api = await client();
+    const request = { source: selected, sort: sort.value, limit: 30, offset };
+    let data = await api.marketOpportunities(request);
+    if (!data.coverage && data.items.length === 30 && !append) {
+      data = await api.marketOpportunities({ ...request, limit: 100 });
+    }
     if (version !== refreshVersion) return;
     sources.replaceChildren(new Option('全部来源', ''), ...data.sources.map(({ source }) => {
       const [kind, ...parts] = source.split(':');
@@ -180,10 +190,16 @@ async function refreshBoard() {
       return;
     }
     sources.value = selected;
-    board.replaceChildren(...data.items.map(renderOpportunity));
-    boardStatus.textContent = data.items.length
-      ? `显示 ${data.items.length} 条 · 热度来自闲鱼公开指标`
-      : '暂无同行样本。可扫描关键词或采集当前闲鱼列表。';
+    const rows = data.items.map(renderOpportunity);
+    if (append) board.append(...rows);
+    else board.replaceChildren(...rows);
+    const coverage = data.coverage;
+    more.hidden = !coverage || board.children.length >= coverage.total;
+    boardStatus.textContent = !board.children.length
+      ? '暂无同行样本。可扫描关键词或采集当前闲鱼列表。'
+      : coverage
+        ? `显示 ${board.children.length}/${coverage.total} 条 · 标价 ${coverage.priced} · 想要 ${coverage.with_wants} · 浏览 ${coverage.with_views} · 卖家 ${coverage.with_seller}`
+        : `显示 ${board.children.length} 条 · 热度来自闲鱼公开指标`;
   } catch (error) {
     if (version === refreshVersion) boardStatus.textContent = error.message;
   }
@@ -217,6 +233,7 @@ function bind(id, action) {
 }
 
 bind('market-refresh', refreshBoard);
+bind('market-more', () => refreshBoard({ append: true }));
 bind('market-save', async () => {
   const terms = parseKeywords(keywords.value);
   if (enabled.checked) await permissions();
@@ -270,7 +287,8 @@ async function initialize() {
 }
 
 export async function saveCurrentMarketPage(result, api) {
-  const items = sampleItems(result.items);
+  const probe = await api.marketOpportunities({ limit: 1 });
+  const items = sampleItems(result.items).slice(0, probe.coverage ? undefined : 50);
   if (!items.length) throw new Error('此页没有可保存的在售商品。');
   const saved = await api.saveMarketSample({ page_url: result.url, observed_at: new Date().toISOString(), items });
   await refreshBoard();

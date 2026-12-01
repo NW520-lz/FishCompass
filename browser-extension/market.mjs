@@ -7,6 +7,7 @@ export const MARKET_SETTINGS = 'marketSettings';
 export const MARKET_STATUS = 'marketStatus';
 export const MAX_KEYWORDS = 6;
 export const MAX_SELLERS = 4;
+export const MAX_MARKET_ITEMS = 120;
 const HOSTS = new Set(MARKET_ORIGINS.map((origin) => new URL(origin).hostname));
 
 export function parseMarketPage(value) {
@@ -55,7 +56,7 @@ export function sampleItems(items) {
   return items.filter((item) =>
     /^[1-9][0-9]{0,31}$/.test(item.item_id) && item.title?.trim().length >= 2
       && !/^(已下架|已卖出|已售出|审核中|发布中)$/.test(item.status_hint || '')
-  ).slice(0, 50).map((item) => ({
+  ).slice(0, MAX_MARKET_ITEMS).map((item) => ({
     item_id: item.item_id,
     title: item.title.trim().slice(0, 250),
     seller_id: item.seller_id ?? null,
@@ -63,6 +64,24 @@ export function sampleItems(items) {
     want_count: metric(item.wants),
     view_count: metric(item.views),
   }));
+}
+
+export function detailQueue(cards, prior, max, attempts = {}) {
+  const previous = new Map(prior.map((item) => [item.item_id, item]));
+  const known = cards.filter((card) => previous.get(card.item_id)?.want_count != null || card.wants != null);
+  known.sort((a, b) =>
+    (previous.get(b.item_id)?.want_count ?? b.wants) - (previous.get(a.item_id)?.want_count ?? a.wants));
+  const recurring = known.slice(0, Math.max(1, Math.floor(max / 3)));
+  const picked = new Set(recurring.map((item) => item.item_id));
+  const remaining = cards.filter((item) => !picked.has(item.item_id));
+  const completeness = (item) => {
+    const record = previous.get(item.item_id);
+    return [record?.want_count, record?.view_count, record?.price_fen, record?.seller_id]
+      .filter((value) => value != null).length;
+  };
+  remaining.sort((a, b) =>
+    (attempts[a.item_id] ?? 0) - (attempts[b.item_id] ?? 0) || completeness(a) - completeness(b));
+  return [...recurring, ...remaining].slice(0, max);
 }
 
 export function mergeDetail(card, detail) {

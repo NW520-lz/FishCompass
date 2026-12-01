@@ -1,13 +1,14 @@
 import { extractVisiblePage } from './extract.mjs';
+import { advanceMarketList } from './list-navigation.mjs';
 import {
-  listingUrl, marketPageUrl, MARKET_ORIGINS, MARKET_SETTINGS, MARKET_STATUS,
-  mergeDetail, parseMarketPage, sampleItems,
+  detailQueue, listingUrl, marketPageUrl, MARKET_ORIGINS, MARKET_SETTINGS, MARKET_STATUS,
+  MAX_MARKET_ITEMS, mergeDetail, parseMarketPage, sampleItems,
 } from './market.mjs';
 import { createWorkbenchClient, DEFAULT_API_BASE } from './workbench.mjs';
 
 const ALARM = 'fishcompass-market';
 const PERIOD_MINUTES = 360;
-const DETAIL_LIMIT = 4;
+const DETAIL_ATTEMPTS = 'marketDetailAttempts';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const recentPages = new Map();
 let scan = null;
@@ -36,9 +37,9 @@ async function status(data) {
   await chrome.storage.local.set({ [MARKET_STATUS]: { ...data, updatedAt: new Date().toISOString() } });
 }
 
-async function readTab(tabId, expected) {
+async function readTab(tabId, expected, timeout = 14_000) {
   let lastError = '页面加载超时，请检查闲鱼页面或登录状态。';
-  const deadline = Date.now() + 14_000;
+  const deadline = Date.now() + timeout;
   do {
     const tab = await chrome.tabs.get(tabId);
     if (tab.status === 'complete') {
@@ -72,14 +73,48 @@ function matchesMarket(expected) {
   };
 }
 
-async function savePage(client, page, items) {
-  const rows = sampleItems(items);
+async function savePage(client, page, items, cap = 50) {
+  const rows = sampleItems(items).slice(0, cap);
   if (!rows.length) throw new Error('这一页没有在售且标题可识别的商品。');
   return client.saveMarketSample({ page_url: page.url, observed_at: new Date().toISOString(), items: rows });
 }
 
 function isGate(error) {
   return /登录或验证|安全验证|访问受限/.test(errorText(error));
+}
+
+async function expandList(tabId, firstPage, matches, cap, deep) {
+  const cards = new Map(firstPage.items.map((item) => [item.item_id, item]));
+  let page = firstPage;
+  let quiet = 0;
+  let nextPages = 0;
+  const maxNextPages = deep ? 4 : 2;
+  for (let step = 0; step < (deep ? 24 : 12) && cards.size < cap; step += 1) {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.url || !matches(new URL(tab.url))) break;
+    const lastItemId = page.items.at(-1).item_id;
+    let advanced;
+    try {
+      [advanced] = await chrome.scripting.executeScript({
+        target: { tabId }, func: advanceMarketList, args: [lastItemId, nextPages < maxNextPages],
+      });
+    } catch (error) {
+      return { items: [...cards.values()].slice(0, cap), stop: error };
+    }
+    if (advanced?.result === 'next') nextPages += 1;
+    await sleep(advanced?.result === 'scroll' ? 300 : 850);
+    try {
+      page = await readTab(tabId, matches, 2_600);
+    } catch (error) {
+      return { items: [...cards.values()].slice(0, cap), stop: error };
+    }
+    const oldSize = cards.size;
+    for (const item of page.items) if (!cards.has(item.item_id)) cards.set(item.item_id, item);
+    const idle = cards.size === oldSize && advanced?.result !== 'scroll';
+    quiet = idle ? quiet + 1 : 0;
+    if (quiet >= 2) break;
+  }
+  return { items: [...cards.values()].slice(0, cap), stop: null };
 }
 
 async function runScan(activePage = null) {
@@ -97,11 +132,15 @@ async function runScan(activePage = null) {
   let workerTabId;
   let scanned = 0;
   let count = 0;
-  let detailCount = 0;
+  let detailsRead = 0;
+  let detailsTried = 0;
+  const coverage = { wants: 0, views: 0, price_fen: 0, seller_id: 0 };
   const failures = [];
   try {
     await status({ state: 'running', message: `正在采集 ${targets.length} 个来源…` });
-    await client.marketOpportunities({ limit: 1 });
+    const probe = await client.marketOpportunities({ limit: 1 });
+    const cap = probe.coverage ? MAX_MARKET_ITEMS : 50;
+    const { [DETAIL_ATTEMPTS]: attempts = {} } = await chrome.storage.local.get(DETAIL_ATTEMPTS);
     const tab = await chrome.tabs.create({
       url: activePage ? 'about:blank' : targets[0],
       active: false,
@@ -110,20 +149,36 @@ async function runScan(activePage = null) {
     for (const [index, target] of targets.entries()) {
       try {
         if (!activePage && index > 0) await chrome.tabs.update(workerTabId, { url: target });
-        const page = await readTab(activePage?.tabId ?? workerTabId, matchesMarket(target));
-        const choices = page.items.filter((item) => sampleItems([item]).length)
-          .sort((a, b) => (b.wants ?? -1) - (a.wants ?? -1)).slice(0, DETAIL_LIMIT);
+        const listTabId = activePage?.tabId ?? workerTabId;
+        const matches = matchesMarket(target);
+        const page = await readTab(listTabId, matches);
+        const expanded = await expandList(listTabId, page, matches, cap, Boolean(activePage));
+        const validIds = new Set(sampleItems(expanded.items).map((item) => item.item_id));
+        const cards = expanded.items.filter((item) => validIds.has(item.item_id));
+        const source = parseMarketPage(target);
+        const key = source.kind === 'search' ? source.key.toLowerCase() : source.key;
+        const previous = await client.marketOpportunities({ source: `browser-${source.kind}:${key}`, limit: 100 });
+        const choices = detailQueue(cards, previous.items, activePage ? 24 : 8, attempts);
         const details = new Map();
-        let gateError;
+        let gateError = expanded.stop && isGate(expanded.stop) ? expanded.stop : null;
+        const deadline = Date.now() + (activePage ? 80_000 : 35_000);
+        const initial = await savePage(client, page, cards, cap);
+        count += initial.item_count;
+        scanned += 1;
+        await status({ state: 'running', message: `「${source.key}」已入库 ${initial.item_count} 条，正在补采详情…` });
         for (const card of choices) {
+          if (gateError || Date.now() >= deadline) break;
+          attempts[card.item_id] = Date.now();
+          detailsTried += 1;
           try {
             await sleep(900);
             await chrome.tabs.update(workerTabId, { url: listingUrl(card.item_id) });
-            const detail = await readTab(workerTabId, (url) =>
+            const isDetail = (url) =>
               MARKET_ORIGINS.includes(`${url.origin}/*`) && url.pathname.replace(/\/+$/, '') === '/item'
-                && (url.searchParams.get('id') || url.searchParams.get('itemId')) === card.item_id
-            );
+                && (url.searchParams.get('id') || url.searchParams.get('itemId')) === card.item_id;
+            const detail = await readTab(workerTabId, isDetail, 4_800);
             details.set(card.item_id, detail.item);
+            detailsRead += 1;
           } catch (error) {
             if (isGate(error)) {
               gateError = error;
@@ -131,11 +186,18 @@ async function runScan(activePage = null) {
             }
           }
         }
-        const saved = await savePage(client, page, page.items.map((card) => mergeDetail(card, details.get(card.item_id))));
-        count += saved.item_count;
-        detailCount += [...details.values()].filter((item) => item.wants !== null || item.views !== null).length;
-        scanned += 1;
-        if (gateError) throw gateError;
+        const recentAttempts = Object.entries(attempts).filter(([, stamp]) => Date.now() - stamp < 7 * 86_400_000)
+          .sort((a, b) => b[1] - a[1]).slice(0, 2000);
+        await chrome.storage.local.set({ [DETAIL_ATTEMPTS]: Object.fromEntries(recentAttempts) });
+        const items = cards.map((card) => mergeDetail(card, details.get(card.item_id)));
+        if (details.size) await savePage(client, page, items, cap);
+        for (const row of sampleItems(items)) {
+          coverage.wants += Number(row.want_count !== null);
+          coverage.views += Number(row.view_count !== null);
+          coverage.price_fen += Number(row.price_fen !== null);
+          coverage.seller_id += Number(row.seller_id !== null);
+        }
+        if (gateError || expanded.stop) throw gateError || expanded.stop;
       } catch (error) {
         const source = parseMarketPage(target);
         failures.push(`${source?.key || '当前页'}：${errorText(error)}`);
@@ -143,7 +205,7 @@ async function runScan(activePage = null) {
       }
       await status({ state: 'running', message: `已处理 ${index + 1}/${targets.length} 个来源，已入库 ${count} 条商品观测。` });
     }
-    const message = `成功 ${scanned}/${targets.length} 个来源，入库 ${count} 条商品观测，${detailCount} 个抽样详情显示热度。`;
+    const message = `成功 ${scanned}/${targets.length} 个来源，入库 ${count} 条，详情读取 ${detailsRead}/${detailsTried}。本轮识别到标价 ${coverage.price_fen}、想要 ${coverage.wants}、浏览 ${coverage.views}、卖家 ${coverage.seller_id} 条。`;
     await status({ state: failures.length ? 'warning' : 'done', message, failures });
   } catch (error) {
     await status({ state: 'error', message: errorText(error) });
@@ -174,7 +236,9 @@ async function autoRead(tab) {
   recentPages.set(key, now);
   try {
     const snapshot = await readTab(tab.id, matchesMarket(tab.url));
-    await savePage(createWorkbenchClient(config.apiBase), snapshot, snapshot.items);
+    const client = createWorkbenchClient(config.apiBase);
+    const probe = await client.marketOpportunities({ limit: 1 });
+    await savePage(client, snapshot, snapshot.items, probe.coverage ? MAX_MARKET_ITEMS : 50);
     await chrome.storage.local.set({ marketLastAutoPage: new Date().toISOString() });
   } catch {
     recentPages.delete(key);
