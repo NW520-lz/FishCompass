@@ -308,7 +308,12 @@ def update_draft(db_path: Path, draft_id: int, payload: DraftUpdateRequest) -> D
             body = append_delivery_facts(payload.body.strip(), facts)
             price = display_price(facts)
             cover = payload.cover_layout_notes.strip()
-            validate_edited_copy(facts, title, strip_delivery_facts(body, facts), *payload.selling_points, cover)
+            draft = get_draft_revision(conn, revision["id"])
+            model_name = require_model(conn, draft["model_id"])["name"]
+            validate_edited_copy(
+                facts, title, strip_delivery_facts(body, facts), *payload.selling_points, cover,
+                model_name=model_name,
+            )
             w1 = ["标题和营销表达需人工核对后再发布"]
             w2 = w3 = []
         conn.execute(
@@ -527,8 +532,11 @@ def validate_edited_copy(
     if offer is None:
         warnings = marketing_warnings(*values)
     else:
-        phrases = {OFFER_CUE.sub("", value) for value in offer_phrases(offer)}
+        confirmed_phrases = {value.strip() for value in offer_phrases(offer)}
+        phrases = {OFFER_CUE.sub("", value) for value in confirmed_phrases}
         for value in values:
+            if value.strip() in confirmed_phrases:
+                continue
             for clause in re.split(r"[，。；、！？，!?;\n]+", value):
                 clause = clause.strip()
                 if model_name:

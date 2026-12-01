@@ -1047,3 +1047,45 @@ def test_v1_draft_rejects_unconfirmed_delivery_and_installation(test_settings):
             assert response.status_code == 422, response.text
             assert response.json()["error"]["code"] == "draft_copy_needs_changes"
         assert client.post(f"{path}/revisions", json=edit).status_code == 201
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_v1_generated_draft_can_be_saved_unchanged(test_settings, legacy):
+    from app.adapters.copywriter_base import GeneratedDraftResult
+
+    class FixedCopywriter:
+        def generate(self, payload):
+            return GeneratedDraftResult(
+                title="Alpha 交付说明", price_display="", body="",
+                selling_points=[] if legacy else ["提供连接帮助，提供在线售后"],
+                cover_layout_notes="", generator_source="fixed",
+            )
+
+    with TestClient(create_app(test_settings, copywriter=FixedCopywriter())) as client:
+        root = draft_model(client)
+        after_sales = "提供连接帮助，提供在线售后"
+        offer = client.put(f"{root}/offer", json={**OFFER, "after_sales": after_sales}).json()
+        job = await_job(client, client.post(f"{root}/drafts", json={
+            "offer_revision_id": offer["offer_revision_id"],
+        }))
+        draft_id = job["result"]["draft_id"]
+        path = f"/api/v1/drafts/{draft_id}"
+        before = client.get(path).json()
+        assert before["title"] == "Alpha 交付说明"
+        assert before["selling_points"] == ([] if legacy else [after_sales])
+        copy = {"title": before["title"], "selling_points": before["selling_points"]}
+        if legacy:
+            response = client.put(f"/api/drafts/{draft_id}", json={
+                **copy, "version_label": before["version_label"],
+                "price_display": before["price_display"], "body": before["description"],
+            })
+            assert response.status_code == 200, response.text
+        else:
+            response = client.post(f"{path}/revisions", json={
+                **copy, "base_revision_id": before["revision_id"], "description": before["description"],
+            })
+            assert response.status_code == 201, response.text
+        after = client.get(path).json()
+        assert after["revision_id"] != before["revision_id"]
+        for field in ("title", "description", "selling_points"):
+            assert after[field] == before[field]
