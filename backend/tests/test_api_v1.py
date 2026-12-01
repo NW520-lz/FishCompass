@@ -462,9 +462,26 @@ def test_v1_model_directory_validates_normalized_identity_and_monitoring(client)
         },
     )
     assert offer_saved.status_code == 200, offer_saved.text
+    after_legacy = client.get(path).json()["items"][0]
+    assert after_legacy["monitoring_enabled"] is True
+    assert after_legacy["category"] == "video_generation"
+    assert after_legacy["offer_complete"] is False
+
+    v1_offer = client.put(
+        f"{path}/{model['id']}/offer",
+        json={
+            "capabilities": ["图生视频 1080p"],
+            "price_fen": 990,
+            "billing_unit": "按条",
+            "delivery_method": "API Key",
+            "usage_limits": "单日 20 条",
+            "after_sales": "首日包调通",
+            "publication_requirements_confirmed": True,
+        },
+    )
+    assert v1_offer.status_code == 200, v1_offer.text
+    assert v1_offer.json()["offer_complete"] is True
     after_offer = client.get(path).json()["items"][0]
-    assert after_offer["monitoring_enabled"] is True
-    assert after_offer["category"] == "video_generation"
     assert after_offer["offer_complete"] is True
 
 
