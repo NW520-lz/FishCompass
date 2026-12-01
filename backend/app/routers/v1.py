@@ -27,6 +27,7 @@ from app.services.ingestion_service import (
     list_observations_v1,
 )
 from app.services.jobs_service import request_fingerprint
+from app.services.keyword_service import KeywordRequest, recommend_keywords
 from app.services.matching_service import enabled_search_terms, snapshot_model_directory
 from app.services.normalization import normalize_term
 
@@ -51,6 +52,11 @@ def read_browser_market(
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict:
     return browser_market_board(request.app.state.settings.db_path, source=source, sort=sort, limit=limit, offset=offset)
+
+
+@router.post("/browser-market/keyword-suggestions")
+def browser_keyword_suggestions(request: Request, payload: KeywordRequest) -> dict:
+    return recommend_keywords(request.app.state.settings.db_path, payload)
 
 
 def _coverage_keywords(values: list[str] | None) -> list[str]:
