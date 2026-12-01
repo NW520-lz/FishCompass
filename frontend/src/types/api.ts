@@ -228,6 +228,91 @@ export interface TrafficComparisonV1 {
   latest_wants: number | null;
 }
 
+export type PlaybookRuleType =
+  | 'keyword'
+  | 'title_formula'
+  | 'traffic_angle'
+  | 'avoid'
+  | 'winning_pattern';
+
+export type PlaybookSource = 'manual' | 'ai_evolved' | 'trial_feedback';
+
+export interface PlaybookRuleV1 {
+  id: string;
+  model_id: string | null;
+  rule_type: PlaybookRuleType;
+  content: string;
+  source: PlaybookSource;
+  confidence_score: number;
+  evidence_summary: string;
+  created_at: string;
+}
+
+export interface HotKeywordV1 {
+  term: string;
+  item_hits: number;
+  want_weight: number;
+  in_offer: boolean;
+}
+
+export interface TopCompetitorV1 {
+  item_id: string;
+  title: string;
+  price_fen: number | null;
+  want_count: number | null;
+  view_count: number | null;
+}
+
+export interface TrafficDirectionV1 {
+  name: string;
+  angle: string;
+  target_buyer: string;
+  recommended_keywords: string[];
+  title_example: string;
+  rationale: string;
+  cta_tip: string;
+}
+
+export interface TrialPatternV1 {
+  publication_id: string;
+  draft_title: string;
+  version_label: string;
+  days_elapsed: number;
+  qualified_inquiries: number | null;
+  latest_wants: number | null;
+  latest_views: number | null;
+}
+
+export interface LearningSummaryV1 {
+  total_publications: number;
+  observed_publications: number;
+  winning_patterns: TrialPatternV1[];
+  underperforming_patterns: TrialPatternV1[];
+  status_note: string;
+}
+
+export interface StrategyRecommendationV1 {
+  model_id: string;
+  model_name: string;
+  evidence_run_id: string | null;
+  evidence_source_name: string | null;
+  sample_count: number;
+  price_positioning: string;
+  hot_keywords: HotKeywordV1[];
+  top_competitors: TopCompetitorV1[];
+  traffic_directions: TrafficDirectionV1[];
+  learning_summary: LearningSummaryV1;
+  playbook_rules: PlaybookRuleV1[];
+  generator_source: string;
+}
+
+export interface PlaybookEvolveOutV1 {
+  added_rules: PlaybookRuleV1[];
+  rules: PlaybookRuleV1[];
+  evidence_run_id: string | null;
+  generator_source: string;
+}
+
 export interface ObservationV1 {
   id: string;
   run_id: string;

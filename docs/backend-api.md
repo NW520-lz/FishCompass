@@ -63,7 +63,10 @@ FastAPI 运行于本机回环地址。前端使用同源代理，SQLite 保存�
 | 方法和路径 | 请求与结果 |
 | --- | --- |
 | `GET /models/{model_id}/drafts` | 列出该模型的草稿及其最新版本。 |
-| `POST /models/{model_id}/drafts` | 用 `offer_revision_id`、选填 `evidence_run_id` 和 `angle` 生成标题、详情和卖点，返回 `202` 和 `job_id`。 |
+| `POST /models/{model_id}/drafts` | 用 `offer_revision_id`、选填 `evidence_run_id` 和 `angle` 调用闲鱼写稿 Agent 生成标题、营销正文+交付事实区、卖点和首图建议，返回 `202` 和 `job_id`。 |
+| `POST /models/{model_id}/strategy-recommendations` | 结合最新（或指定）同行市场证据、已确认交付方案、7 天测款反馈与 Playbook，输出高热搜索词、同行定位及 3~4 个闲鱼流量与写稿方向。 |
+| `GET/POST/DELETE /models/{model_id}/playbook` | 读取、新增或删除该模型（及全局）的 Agent 进化经验规则。 |
+| `POST /models/{model_id}/playbook/evolve` | 基于同行证据与历史 7 天测款表现提炼并去重沉淀新规则到 `agent_playbooks`，持续提升后续写稿效果。 |
 | `GET /drafts/{draft_id}` | 返回草稿及其版本列表。可用 `revision_id` 读取一次旧版本。 |
 | `POST /drafts/{draft_id}/revisions` | 提交 `base_revision_id`、`title`、`description`、`selling_points[]`。返回 `201` 和创建的完整版本。 |
 | `GET /publications` / `POST /publications` | 列出上架记录，或根据 `draft_revision_id`、`listing_url`、`published_at` 登记运营者实际已手动上架的商品。新增返回 `201`。 |

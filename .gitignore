@@ -36,3 +36,6 @@ Thumbs.db
 
 # Superpowers SDD scratch workspace
 .superpowers/
+
+# Local CodeGraph index
+.codegraph/

@@ -517,3 +517,100 @@ class TrafficComparisonV1(BaseModel):
     days_elapsed: int
     latest_views: PublicationCount | None
     latest_wants: PublicationCount | None
+
+
+PlaybookRuleType = Literal["keyword", "title_formula", "traffic_angle", "avoid", "winning_pattern"]
+PlaybookSource = Literal["manual", "ai_evolved", "trial_feedback"]
+
+
+class PlaybookRuleCreateV1(BaseModel):
+    rule_type: PlaybookRuleType = "traffic_angle"
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=500)]
+    global_scope: bool = False
+    evidence_summary: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
+
+
+class PlaybookRuleOutV1(BaseModel):
+    id: str
+    model_id: str | None
+    rule_type: PlaybookRuleType
+    content: str
+    source: PlaybookSource
+    confidence_score: float
+    evidence_summary: str
+    created_at: str
+
+
+class StrategyRecommendRequestV1(BaseModel):
+    evidence_run_id: ResourceId | None = None
+    use_ai: bool = True
+
+
+class PlaybookEvolveRequestV1(BaseModel):
+    evidence_run_id: ResourceId | None = None
+    use_ai: bool = True
+
+
+class HotKeywordOutV1(BaseModel):
+    term: str
+    item_hits: int
+    want_weight: int
+    in_offer: bool = False
+
+
+class TopCompetitorOutV1(BaseModel):
+    item_id: str
+    title: str
+    price_fen: int | None
+    want_count: int | None
+    view_count: int | None
+
+
+class TrafficDirectionOutV1(BaseModel):
+    name: str
+    angle: str
+    target_buyer: str
+    recommended_keywords: list[str]
+    title_example: str
+    rationale: str
+    cta_tip: str
+
+
+class TrialPatternOutV1(BaseModel):
+    publication_id: str
+    draft_title: str
+    version_label: str
+    days_elapsed: int
+    qualified_inquiries: int | None
+    latest_wants: int | None
+    latest_views: int | None
+
+
+class LearningSummaryOutV1(BaseModel):
+    total_publications: int
+    observed_publications: int
+    winning_patterns: list[TrialPatternOutV1]
+    underperforming_patterns: list[TrialPatternOutV1]
+    status_note: str
+
+
+class StrategyRecommendationOutV1(BaseModel):
+    model_id: str
+    model_name: str
+    evidence_run_id: str | None
+    evidence_source_name: str | None
+    sample_count: int
+    price_positioning: str
+    hot_keywords: list[HotKeywordOutV1]
+    top_competitors: list[TopCompetitorOutV1]
+    traffic_directions: list[TrafficDirectionOutV1]
+    learning_summary: LearningSummaryOutV1
+    playbook_rules: list[PlaybookRuleOutV1]
+    generator_source: str
+
+
+class PlaybookEvolveOutV1(BaseModel):
+    added_rules: list[PlaybookRuleOutV1]
+    rules: list[PlaybookRuleOutV1]
+    evidence_run_id: str | None
+    generator_source: str

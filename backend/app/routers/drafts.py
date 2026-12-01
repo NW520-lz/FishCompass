@@ -16,6 +16,19 @@ from app.schemas import (
     DraftOut,
     DraftRevisionCreateV1,
     DraftUpdateRequest,
+    PlaybookEvolveOutV1,
+    PlaybookEvolveRequestV1,
+    PlaybookRuleCreateV1,
+    PlaybookRuleOutV1,
+    StrategyRecommendRequestV1,
+    StrategyRecommendationOutV1,
+)
+from app.services.draft_agent_service import (
+    add_playbook_rule,
+    delete_playbook_rule,
+    evolve_playbook,
+    list_playbook_rules,
+    recommend_draft_strategy,
 )
 from app.services.draft_service import (
     ModelNotReadyError,
@@ -74,6 +87,58 @@ def save_draft_route(
     idempotency_key: Annotated[str | None, Header(max_length=255)] = None,
 ) -> dict:
     return save_draft_revision(request.app.state.settings.db_path, draft_number(draft_id), payload, idempotency_key)
+
+
+@v1_router.post("/models/{model_id}/strategy-recommendations", response_model=StrategyRecommendationOutV1)
+def post_strategy_recommendations(
+    request: Request,
+    model_id: str,
+    payload: StrategyRecommendRequestV1 | None = None,
+) -> StrategyRecommendationOutV1:
+    body = payload or StrategyRecommendRequestV1()
+    return recommend_draft_strategy(
+        request.app.state.settings.db_path,
+        model_id_number(model_id),
+        evidence_run_id=body.evidence_run_id,
+        use_ai=body.use_ai,
+    )
+
+
+@v1_router.get("/models/{model_id}/playbook")
+def get_model_playbook(request: Request, model_id: str) -> dict[str, list[PlaybookRuleOutV1]]:
+    return {"items": list_playbook_rules(request.app.state.settings.db_path, model_id_number(model_id))}
+
+
+@v1_router.post("/models/{model_id}/playbook", response_model=PlaybookRuleOutV1, status_code=201)
+def post_model_playbook_rule(
+    request: Request, model_id: str, payload: PlaybookRuleCreateV1,
+) -> PlaybookRuleOutV1:
+    return add_playbook_rule(request.app.state.settings.db_path, model_id_number(model_id), payload)
+
+
+@v1_router.delete("/models/{model_id}/playbook/{rule_id}")
+def delete_model_playbook_rule(request: Request, model_id: str, rule_id: str) -> dict[str, bool]:
+    if not rule_id.isascii() or not rule_id.isdecimal() or not 0 < int(rule_id) < 2**63:
+        raise ApiError(404, "playbook_rule_not_found", "进化规则不存在")
+    deleted = delete_playbook_rule(request.app.state.settings.db_path, model_id_number(model_id), int(rule_id))
+    if not deleted:
+        raise ApiError(404, "playbook_rule_not_found", "进化规则不存在")
+    return {"deleted": True}
+
+
+@v1_router.post("/models/{model_id}/playbook/evolve", response_model=PlaybookEvolveOutV1)
+def post_evolve_model_playbook(
+    request: Request,
+    model_id: str,
+    payload: PlaybookEvolveRequestV1 | None = None,
+) -> PlaybookEvolveOutV1:
+    body = payload or PlaybookEvolveRequestV1()
+    return evolve_playbook(
+        request.app.state.settings.db_path,
+        model_id_number(model_id),
+        evidence_run_id=body.evidence_run_id,
+        use_ai=body.use_ai,
+    )
 
 
 @router.get("/api/settings/ai", response_model=AiSettingsOut)

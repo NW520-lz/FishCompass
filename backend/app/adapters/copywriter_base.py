@@ -28,10 +28,15 @@ class DraftGenerationInput:
     usage_limits: str
     delivery_method: str
     after_sales_policy: str
+    model_aliases: list[str] = field(default_factory=list)
     top_keywords: list[str] = field(default_factory=list)
     selling_points: list[str] = field(default_factory=list)
     price_band_summary: str = ""
     cover_suggestions: list[str] = field(default_factory=list)
+    competitor_titles: list[str] = field(default_factory=list)
+    playbook_rules: list[str] = field(default_factory=list)
+    trial_winners: list[str] = field(default_factory=list)
+    trial_weak: list[str] = field(default_factory=list)
     angle_hint: str = ""
     marketing_only: bool = False
     allowed_titles: tuple[str, ...] = ()

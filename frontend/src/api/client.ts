@@ -32,11 +32,15 @@ import type {
   ObservationV1,
   OpportunityBoard,
   OpportunityBoardV1,
+  PlaybookEvolveOutV1,
+  PlaybookRuleType,
+  PlaybookRuleV1,
   ProductObservation,
   ProductSummary,
   PublicationCreateV1,
   PublicationV1,
   PublishedListing,
+  StrategyRecommendationV1,
   TrafficComparisonV1,
   V1Job,
 } from '@/types/api';
@@ -362,6 +366,61 @@ export const api = {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
+    });
+  },
+
+  recommendDraftStrategyV1(
+    modelId: string,
+    payload: { evidence_run_id?: string | null; use_ai?: boolean } = {}
+  ): Promise<StrategyRecommendationV1> {
+    return requestV1(`/models/${encodeURIComponent(modelId)}/strategy-recommendations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        evidence_run_id: payload.evidence_run_id ?? null,
+        use_ai: payload.use_ai ?? true,
+      }),
+    });
+  },
+
+  getModelPlaybookV1(modelId: string): Promise<{ items: PlaybookRuleV1[] }> {
+    return requestV1(`/models/${encodeURIComponent(modelId)}/playbook`);
+  },
+
+  addPlaybookRuleV1(
+    modelId: string,
+    payload: {
+      rule_type: PlaybookRuleType;
+      content: string;
+      global_scope?: boolean;
+      evidence_summary?: string;
+    }
+  ): Promise<PlaybookRuleV1> {
+    return requestV1(`/models/${encodeURIComponent(modelId)}/playbook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deletePlaybookRuleV1(modelId: string, ruleId: string): Promise<{ deleted: boolean }> {
+    return requestV1(
+      `/models/${encodeURIComponent(modelId)}/playbook/${encodeURIComponent(ruleId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  evolveModelPlaybookV1(
+    modelId: string,
+    payload: { evidence_run_id?: string | null; use_ai?: boolean } = {}
+  ): Promise<PlaybookEvolveOutV1> {
+    return requestV1(`/models/${encodeURIComponent(modelId)}/playbook/evolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        evidence_run_id: payload.evidence_run_id ?? null,
+        use_ai: payload.use_ai ?? true,
+      }),
     });
   },
 

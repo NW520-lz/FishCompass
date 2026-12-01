@@ -265,6 +265,20 @@ CREATE TABLE IF NOT EXISTS test_metrics_daily (
     updated_at TEXT NOT NULL,
     UNIQUE (listing_id, record_date)
 );
+
+CREATE TABLE IF NOT EXISTS agent_playbooks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model_id INTEGER REFERENCES monitored_models(id) ON DELETE CASCADE,
+    rule_type TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    confidence_score REAL NOT NULL DEFAULT 1.0,
+    evidence_summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_playbooks_model
+    ON agent_playbooks (model_id, id DESC);
 """
 
 

@@ -3,17 +3,22 @@ import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   AlertTriangle,
+  Brain,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Compass,
   Copy,
   ExternalLink,
   History,
   Link2,
+  Plus,
   RefreshCw,
   Save,
   Settings,
   Sparkles,
+  Trash2,
+  TrendingUp,
 } from 'lucide-vue-next';
 import { ApiError, api, pollJobV1 } from '@/api/client';
 import { useToast } from '@/composables/useToast';
@@ -36,8 +41,12 @@ import type {
   DraftSummaryV1,
   ModelOfferResponseV1,
   ModelV1,
+  PlaybookRuleType,
+  PlaybookRuleV1,
   PublicationV1,
+  StrategyRecommendationV1,
   TrafficComparisonV1,
+  TrafficDirectionV1,
   V1Job,
 } from '@/types/api';
 import MetricValue from '@/components/MetricValue.vue';
@@ -59,6 +68,30 @@ const draftJob = ref<V1Job<{ draft_id?: string; revision_id?: string }> | null>(
 const busyDraft = ref(false);
 const busySaveRevision = ref(false);
 const revisionConflict = ref(false);
+
+const strategyRec = ref<StrategyRecommendationV1 | null>(null);
+const busyStrategy = ref(false);
+const busyEvolve = ref(false);
+const showCompetitorSamples = ref(false);
+const playbookRules = ref<PlaybookRuleV1[]>([]);
+const newRuleForm = reactive<{ rule_type: PlaybookRuleType; content: string }>({
+  rule_type: 'traffic_angle',
+  content: '',
+});
+
+const RULE_TYPE_LABELS: Record<PlaybookRuleType, string> = {
+  keyword: '核心热词',
+  title_formula: '标题公式',
+  traffic_angle: '流量方向',
+  winning_pattern: '测款胜出',
+  avoid: '避坑规则',
+};
+
+const PLAYBOOK_SOURCE_LABELS: Record<PlaybookRuleV1['source'], string> = {
+  manual: '手动沉淀',
+  ai_evolved: 'AI 提炼',
+  trial_feedback: '测款进化',
+};
 
 const aiSettings = ref<AiSettings | null>(null);
 const showAiSettings = ref(false);
@@ -234,17 +267,28 @@ async function selectRevision(revisionId: string) {
 async function loadModelWorkspace(modelId: string) {
   revisionConflict.value = false;
   draftJob.value = null;
+  strategyRec.value = null;
+  showCompetitorSamples.value = false;
   try {
-    const [offerRes, draftsRes, marketRunsRes] = await Promise.all([
+    const [offerRes, draftsRes, marketRunsRes, quickStrategy] = await Promise.all([
       api.getModelOfferV1(modelId),
       api.getModelDraftsV1(modelId),
       api.getCaptureRunsV1('market'),
+      api.recommendDraftStrategyV1(modelId, { use_ai: false }).catch(() => null),
     ]);
     if (selectedModelId.value !== modelId) return;
     offerMeta.value = offerRes;
     drafts.value = draftsRes.items;
     marketEvidenceRuns.value = marketRunsRes.items.filter((r) => r.status === 'succeeded');
+    strategyRec.value = quickStrategy;
+    playbookRules.value = quickStrategy?.playbook_rules ?? [];
+
     if (
+      quickStrategy?.evidence_run_id &&
+      marketEvidenceRuns.value.some((r) => r.id === quickStrategy.evidence_run_id)
+    ) {
+      selectedEvidenceRunId.value = quickStrategy.evidence_run_id;
+    } else if (
       selectedEvidenceRunId.value &&
       !marketEvidenceRuns.value.some((r) => r.id === selectedEvidenceRunId.value)
     ) {
@@ -262,6 +306,111 @@ async function loadModelWorkspace(modelId: string) {
   } catch (err) {
     push(formatApiError(err, '加载模型草稿工作区失败'), 'error');
   }
+}
+
+async function handleRecommendStrategy(useAi = true) {
+  if (!selectedModel.value) return;
+  busyStrategy.value = true;
+  try {
+    const res = await api.recommendDraftStrategyV1(selectedModel.value.id, {
+      evidence_run_id: selectedEvidenceRunId.value || null,
+      use_ai: useAi,
+    });
+    strategyRec.value = res;
+    playbookRules.value = res.playbook_rules;
+    if (res.evidence_run_id && marketEvidenceRuns.value.some((r) => r.id === res.evidence_run_id)) {
+      selectedEvidenceRunId.value = res.evidence_run_id;
+    }
+    push(
+      res.generator_source.startsWith('openai:')
+        ? `AI 策略顾问（${res.generator_source}）已基于 ${res.sample_count} 条同行样本生成推荐`
+        : `已基于 ${res.sample_count} 条同行样本更新流量方向推荐`,
+      'success'
+    );
+  } catch (err) {
+    push(formatApiError(err, '生成流量方向推荐失败'), 'error');
+  } finally {
+    busyStrategy.value = false;
+  }
+}
+
+async function handleEvolvePlaybook() {
+  if (!selectedModel.value) return;
+  busyEvolve.value = true;
+  try {
+    const res = await api.evolveModelPlaybookV1(selectedModel.value.id, {
+      evidence_run_id: selectedEvidenceRunId.value || null,
+      use_ai: true,
+    });
+    playbookRules.value = res.rules;
+    if (strategyRec.value) {
+      strategyRec.value = { ...strategyRec.value, playbook_rules: res.rules };
+    }
+    push(
+      res.added_rules.length
+        ? `Agent 已提炼并沉淀 ${res.added_rules.length} 条新进化规则`
+        : '当前同行与测款规律已在记忆库中，暂无重复规则新增',
+      'success'
+    );
+  } catch (err) {
+    push(formatApiError(err, '进化 Agent 记忆失败'), 'error');
+  } finally {
+    busyEvolve.value = false;
+  }
+}
+
+async function handleAddPlaybookRule() {
+  if (!selectedModel.value || !newRuleForm.content.trim()) return;
+  try {
+    const created = await api.addPlaybookRuleV1(selectedModel.value.id, {
+      rule_type: newRuleForm.rule_type,
+      content: newRuleForm.content.trim(),
+    });
+    playbookRules.value = [created, ...playbookRules.value];
+    if (strategyRec.value) {
+      strategyRec.value = { ...strategyRec.value, playbook_rules: playbookRules.value };
+    }
+    newRuleForm.content = '';
+    push('已沉淀到 Agent 进化记忆，下次写稿自动生效', 'success');
+  } catch (err) {
+    push(formatApiError(err, '保存规则失败'), 'error');
+  }
+}
+
+async function handleDeletePlaybookRule(ruleId: string) {
+  if (!selectedModel.value) return;
+  try {
+    await api.deletePlaybookRuleV1(selectedModel.value.id, ruleId);
+    playbookRules.value = playbookRules.value.filter((r) => r.id !== ruleId);
+    if (strategyRec.value) {
+      strategyRec.value = { ...strategyRec.value, playbook_rules: playbookRules.value };
+    }
+    push('已移除该条进化规则', 'success');
+  } catch (err) {
+    push(formatApiError(err, '删除规则失败'), 'error');
+  }
+}
+
+function appendKeywordToAngle(term: string) {
+  const current = angleHint.value.trim();
+  if (current.includes(term)) return;
+  angleHint.value = current ? `${current} ${term}` : term;
+}
+
+async function handleGenerateFromDirection(dir: TrafficDirectionV1) {
+  const kwHint = dir.recommended_keywords.slice(0, 3).join('/');
+  angleHint.value = kwHint ? `${dir.angle}（热词：${kwHint}）` : dir.angle;
+  if (
+    strategyRec.value?.evidence_run_id &&
+    marketEvidenceRuns.value.some((r) => r.id === strategyRec.value?.evidence_run_id)
+  ) {
+    selectedEvidenceRunId.value = strategyRec.value.evidence_run_id;
+  }
+  if (!isModelReadyToGenerate.value) {
+    push('已将推荐方向填入角度框；请先补齐交付方案后再生成草稿', 'info');
+    return;
+  }
+  await handleGenerateDraft();
 }
 
 async function loadTrafficComparison() {
@@ -364,6 +513,7 @@ async function handleGenerateDraft() {
     draftJob.value = { id: job_id, kind: 'generate_draft', status: 'queued', result: null, error: null };
 
     const finished = await pollJobV1<{ draft_id?: string; revision_id?: string }>(job_id, {
+      timeoutMs: 45000,
       onUpdate: (job) => {
         draftJob.value = job;
       },
@@ -688,6 +838,193 @@ function prefillDailyEntry(pubId: string, item: DailyResultV1) {
             <div v-else class="muted-text">尚未填写该模型的交付方案。</div>
           </div>
 
+          <!-- Xianyu Traffic Strategy Advisor & Self-Evolving Agent Playbook -->
+          <div class="panel panel-body stack-md">
+            <div class="row-wrap" style="justify-content: space-between">
+              <div class="row-wrap">
+                <Compass :size="16" style="color: var(--primary)" />
+                <strong style="font-size: 13.5px">闲鱼流量方向与写稿 Agent 推荐</strong>
+                <span v-if="strategyRec?.evidence_run_id" class="badge badge-info">
+                  市场批次 #{{ strategyRec.evidence_run_id }}（{{ strategyRec.sample_count }} 条同行样本）
+                </span>
+                <span v-else class="badge badge-neutral">尚无该模型市场样本</span>
+                <span v-if="strategyRec" class="badge badge-neutral">
+                  {{ strategyRec.generator_source }}
+                </span>
+              </div>
+              <div class="row-wrap">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="busyEvolve"
+                  @click="handleEvolvePlaybook"
+                >
+                  <Brain :size="13" />
+                  {{ busyEvolve ? '提炼进化中...' : '从同行与测款进化 Agent' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="busyStrategy"
+                  @click="handleRecommendStrategy(true)"
+                >
+                  <TrendingUp :size="13" />
+                  {{ busyStrategy ? 'AI 分析中...' : 'AI 推荐流量与写稿方向' }}
+                </button>
+              </div>
+            </div>
+
+            <template v-if="strategyRec">
+              <!-- Price Positioning & Hot Keywords Radar -->
+              <div class="panel-subtle panel-body stack-sm">
+                <div style="font-size: 12.5px">
+                  <strong>同行定位判断：</strong>{{ strategyRec.price_positioning }}
+                </div>
+
+                <div v-if="strategyRec.hot_keywords.length" class="stack-sm">
+                  <div class="row-wrap" style="justify-content: space-between">
+                    <span class="muted-text">同行高频搜索热词（点击可添加到写稿角度）：</span>
+                    <button
+                      v-if="strategyRec.top_competitors.length"
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      @click="showCompetitorSamples = !showCompetitorSamples"
+                    >
+                      {{ showCompetitorSamples ? '收起' : '查看' }}头部同行样本（{{ strategyRec.top_competitors.length }}）
+                    </button>
+                  </div>
+                  <div class="row-wrap">
+                    <button
+                      v-for="kw in strategyRec.hot_keywords"
+                      :key="kw.term"
+                      type="button"
+                      class="kw-chip"
+                      :class="{ 'kw-chip-matched': kw.in_offer }"
+                      :title="`命中 ${kw.item_hits} 条同行 · 想要权重 ${kw.want_weight}`"
+                      @click="appendKeywordToAngle(kw.term)"
+                    >
+                      <span>{{ kw.term }}</span>
+                      <span class="kw-chip-meta">
+                        {{ kw.item_hits }}条<template v-if="kw.want_weight > 0">·{{ kw.want_weight }}想要</template>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="showCompetitorSamples && strategyRec.top_competitors.length" class="peer-list">
+                  <div
+                    v-for="peer in strategyRec.top_competitors"
+                    :key="peer.item_id"
+                    class="peer-row"
+                  >
+                    <span class="peer-title">{{ peer.title }}</span>
+                    <span class="peer-meta mono">
+                      <template v-if="peer.price_fen !== null">{{ formatFenYuanText(peer.price_fen) }}</template>
+                      <template v-else>价缺失</template>
+                      · {{ peer.want_count ?? '—' }}想要 · {{ peer.view_count ?? '—' }}浏览
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Recommended Traffic & Draft Directions -->
+              <div class="direction-grid">
+                <article
+                  v-for="(dir, idx) in strategyRec.traffic_directions"
+                  :key="`${dir.name}-${idx}`"
+                  class="direction-card"
+                >
+                  <div class="row-wrap" style="justify-content: space-between; align-items: flex-start">
+                    <strong class="direction-name">{{ dir.name }}</strong>
+                    <button
+                      type="button"
+                      class="btn btn-accent btn-sm"
+                      :disabled="busyDraft"
+                      @click="handleGenerateFromDirection(dir)"
+                    >
+                      <Sparkles :size="12" />
+                      按此方向写草稿
+                    </button>
+                  </div>
+                  <div class="muted-text"><strong>目标买家：</strong>{{ dir.target_buyer }}</div>
+                  <div class="row-wrap">
+                    <span
+                      v-for="term in dir.recommended_keywords"
+                      :key="term"
+                      class="badge badge-info"
+                    >
+                      {{ term }}
+                    </span>
+                  </div>
+                  <div class="direction-title-box">
+                    <span class="muted-text">参考标题思路：</span>{{ dir.title_example }}
+                  </div>
+                  <div class="muted-text">{{ dir.rationale }}</div>
+                  <div class="direction-cta"><strong>转化提示：</strong>{{ dir.cta_tip }}</div>
+                </article>
+              </div>
+
+              <!-- Self-Evolving Agent Memory (Playbook + 7d Trial Learning) -->
+              <div class="panel-subtle panel-body stack-sm">
+                <div class="row-wrap" style="justify-content: space-between">
+                  <div class="row-wrap">
+                    <Brain :size="14" style="color: var(--primary)" />
+                    <strong style="font-size: 12.5px">
+                      Agent 进化记忆库（{{ playbookRules.length }} 条生效，每次写稿自动注入）
+                    </strong>
+                  </div>
+                  <span class="muted-text">
+                    历史已测链接 {{ strategyRec.learning_summary.observed_publications }}/{{ strategyRec.learning_summary.total_publications }}
+                  </span>
+                </div>
+
+                <div class="muted-text">{{ strategyRec.learning_summary.status_note }}</div>
+
+                <div v-if="playbookRules.length" class="playbook-list">
+                  <div v-for="rule in playbookRules" :key="rule.id" class="playbook-item">
+                    <div class="row-wrap" style="gap: 6px; flex: 1; min-width: 0">
+                      <span class="badge badge-success">{{ RULE_TYPE_LABELS[rule.rule_type] }}</span>
+                      <span class="badge badge-neutral">{{ PLAYBOOK_SOURCE_LABELS[rule.source] }}</span>
+                      <span class="playbook-content">{{ rule.content }}</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      title="删除规则"
+                      @click="handleDeletePlaybookRule(rule.id)"
+                    >
+                      <Trash2 :size="12" />
+                    </button>
+                  </div>
+                </div>
+
+                <form class="playbook-add-row" @submit.prevent="handleAddPlaybookRule">
+                  <select v-model="newRuleForm.rule_type" class="select" style="width: 120px">
+                    <option value="title_formula">标题公式</option>
+                    <option value="keyword">核心热词</option>
+                    <option value="traffic_angle">流量方向</option>
+                    <option value="winning_pattern">测款胜出</option>
+                    <option value="avoid">避坑规则</option>
+                  </select>
+                  <input
+                    v-model="newRuleForm.content"
+                    class="input"
+                    style="flex: 1"
+                    placeholder="手动沉淀一条闲鱼运营经验（如：标题前12字必须带 Seedance 2.5 + 即梦）"
+                  />
+                  <button
+                    type="submit"
+                    class="btn btn-sm"
+                    :disabled="!newRuleForm.content.trim()"
+                  >
+                    <Plus :size="13" />
+                    沉淀规则
+                  </button>
+                </form>
+              </div>
+            </template>
+          </div>
+
           <!-- Draft Generator & Immutable Revision Editor -->
           <div class="panel panel-body stack-md">
             <div class="row-wrap" style="justify-content: space-between">
@@ -720,8 +1057,8 @@ function prefillDailyEntry(pubId: string, item: DailyResultV1) {
                 <input
                   v-model="angleHint"
                   class="input"
-                  style="width: 190px"
-                  placeholder="可选角度：接入说明 / 使用说明"
+                  style="width: 220px"
+                  placeholder="写稿方向 / 热词（可点上方推荐）"
                 />
                 <button
                   type="button"
@@ -866,8 +1203,18 @@ function prefillDailyEntry(pubId: string, item: DailyResultV1) {
                     />
                   </div>
                   <div v-if="activeDisplayedRevision?.cover_layout_notes">
-                    <label class="field-label">主图排版建议</label>
-                    <div class="panel-subtle panel-body muted-text">
+                    <div class="row-wrap" style="justify-content: space-between; margin-bottom: 4px">
+                      <label class="field-label" style="margin-bottom: 0">闲鱼首图大字排版建议</label>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        @click="copyText(activeDisplayedRevision.cover_layout_notes, '首图建议')"
+                      >
+                        <Copy :size="12" />
+                        复制首图建议
+                      </button>
+                    </div>
+                    <div class="panel-subtle panel-body muted-text" style="white-space: pre-line">
                       {{ activeDisplayedRevision.cover_layout_notes }}
                     </div>
                   </div>
@@ -1253,6 +1600,120 @@ function prefillDailyEntry(pubId: string, item: DailyResultV1) {
 .muted-text {
   font-size: 12px;
   color: var(--muted);
+}
+
+.kw-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.kw-chip:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.kw-chip-matched {
+  border-color: var(--primary);
+}
+
+.kw-chip-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.peer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px dashed var(--border);
+  padding-top: 8px;
+}
+
+.peer-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.peer-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.peer-meta {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.direction-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-3);
+}
+
+.direction-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.direction-name {
+  font-size: 13px;
+}
+
+.direction-title-box {
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.direction-cta {
+  font-size: 12px;
+  color: var(--primary);
+}
+
+.playbook-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.playbook-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.playbook-content {
+  word-break: break-word;
+}
+
+.playbook-add-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 @media (max-width: 1024px) {
