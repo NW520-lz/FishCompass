@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import re
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import ZoneInfo
+
+from app.api_errors import ApiError, utc_timestamp
+from app.services.draft_service import get_draft_revision
+from app.services.jobs_service import request_fingerprint
 from pathlib import Path
 
 from app.db import get_connection, utc_now_iso
 from app.schemas import (
+    DailyResultUpsertV1,
+    DailyResultV1,
+    DailyResultsV1,
+    PublicationCreateV1,
+    PublicationV1,
+    TrafficComparisonV1,
     DailyMetricOut,
     DailyMetricUpsert,
     ListingComparisonRowOut,
@@ -25,7 +39,7 @@ def _row_to_listing(row) -> PublishedListingOut:
         xianyu_url=row["xianyu_url"],
         draft_title_snapshot=row["draft_title_snapshot"],
         draft_version_snapshot=row["draft_version_snapshot"],
-        published_at=row["published_at"],
+        published_at=_publication_date(row).isoformat(),
         status=row["status"],
         notes=row["notes"],
         created_at=row["created_at"],
@@ -75,6 +89,10 @@ def get_listing_by_id(db_path: Path, listing_id: int) -> PublishedListingOut | N
 def create_published_listing(db_path: Path, payload: PublishedListingCreate) -> PublishedListingOut:
     now = utc_now_iso()
     with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        item_id = _xianyu_item_id(payload.xianyu_url)
+        if item_id and _publication_by_item(conn, item_id):
+            raise ValueError("这个闲鱼商品已经登记")
         draft_row = conn.execute(
             "SELECT id, model_id, title, version_label FROM listing_drafts WHERE id = ?",
             (payload.draft_id,),
@@ -118,19 +136,29 @@ def create_published_listing(db_path: Path, payload: PublishedListingCreate) -> 
 def update_published_listing(
     db_path: Path, listing_id: int, payload: PublishedListingUpdate
 ) -> PublishedListingOut | None:
-    existing = get_listing_by_id(db_path, listing_id)
-    if existing is None:
-        return None
     date.fromisoformat(payload.published_at)
     now = utc_now_iso()
     with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("SELECT * FROM published_listings WHERE id = ?", (listing_id,)).fetchone()
+        if existing is None:
+            return None
+        published_at = payload.published_at
+        if existing["draft_revision_id"] is not None:
+            if payload.xianyu_url != existing["xianyu_url"] or published_at != _publication_date(existing).isoformat():
+                raise ValueError("已绑定草稿修订的上架链接和日期不可修改")
+            published_at = existing["published_at"]
+        else:
+            item_id = _xianyu_item_id(payload.xianyu_url)
+            if item_id and item_id != _xianyu_item_id(existing["xianyu_url"]) and _publication_by_item(conn, item_id):
+                raise ValueError("这个闲鱼商品已经登记")
         conn.execute(
             """
             UPDATE published_listings
             SET xianyu_url = ?, published_at = ?, status = ?, notes = ?, updated_at = ?
             WHERE id = ?
             """,
-            (payload.xianyu_url, payload.published_at, payload.status, payload.notes.strip(), now, listing_id),
+            (payload.xianyu_url, published_at, payload.status, payload.notes.strip(), now, listing_id),
         )
     return get_listing_by_id(db_path, listing_id)
 
@@ -290,3 +318,232 @@ def compare_listings_7d(
         )
     )
     return rows_out
+
+
+_PUBLICATION_SELECT = """
+    SELECT p.*, m.name AS model_name
+    FROM published_listings p JOIN monitored_models m ON m.id = p.model_id
+"""
+_XIANYU_DETAILS = {
+    "goofish.com": {"/item"},
+    "www.goofish.com": {"/item"},
+    "m.goofish.com": {"/item"},
+    "2.taobao.com": {"/item.htm", "/item"},
+}
+
+
+def _xianyu_item_id(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in {"http", "https"}
+            or parts.netloc.lower() not in _XIANYU_DETAILS
+            or parts.path.rstrip("/") not in _XIANYU_DETAILS[parts.netloc.lower()]
+        ):
+            return None
+        values = {value for key, value in parse_qsl(parts.query, keep_blank_values=True) if key in {"id", "itemId"}}
+    except ValueError:
+        return None
+    if len(values) != 1:
+        return None
+    value = values.pop()
+    if not re.fullmatch(r"[0-9]{1,32}", value):
+        return None
+    return value.lstrip("0") or None
+
+
+def _publication_date(row: sqlite3.Row) -> date:
+    if row["publication_timezone"] is None:
+        return date.fromisoformat(row["published_at"])
+    stamp = datetime.fromisoformat(row["published_at"])
+    return stamp.astimezone(ZoneInfo(row["publication_timezone"])).date()
+
+
+def _publication_v1(row: sqlite3.Row) -> PublicationV1:
+    return PublicationV1(
+        id=str(row["id"]),
+        draft_id=str(row["draft_id"]),
+        draft_revision_id=row["draft_revision_id"],
+        model_id=str(row["model_id"]),
+        model_name=row["model_name"],
+        item_id=row["item_id"] or _xianyu_item_id(row["xianyu_url"]),
+        listing_url=row["xianyu_url"],
+        draft_title_snapshot=row["draft_title_snapshot"],
+        draft_version_snapshot=row["draft_version_snapshot"],
+        published_at=row["published_at"] if row["publication_timezone"] else None,
+        published_date=_publication_date(row),
+        timezone=row["publication_timezone"],
+        legacy_snapshot_limited=row["draft_revision_id"] is None,
+        status=row["status"],
+    )
+
+
+def _publication_row(conn: sqlite3.Connection, publication_id: str | int) -> sqlite3.Row:
+    row = conn.execute(_PUBLICATION_SELECT + " WHERE p.id = ?", (publication_id,)).fetchone()
+    if row is None:
+        raise ApiError(404, "publication_not_found", "上架记录不存在")
+    return row
+
+
+def _publication_by_item(conn: sqlite3.Connection, item_id: str) -> sqlite3.Row | None:
+    row = conn.execute(_PUBLICATION_SELECT + " WHERE p.item_id = ?", (item_id,)).fetchone()
+    if row is not None:
+        return row
+    legacy = conn.execute(_PUBLICATION_SELECT + " WHERE p.item_id IS NULL ORDER BY p.id")
+    return next((row for row in legacy if _xianyu_item_id(row["xianyu_url"]) == item_id), None)
+
+
+def list_publications(db_path: Path) -> list[PublicationV1]:
+    with get_connection(db_path) as conn:
+        items = [_publication_v1(row) for row in conn.execute(_PUBLICATION_SELECT)]
+    return sorted(items, key=lambda row: (row.published_date, int(row.id)), reverse=True)
+
+
+def register_publication(
+    db_path: Path, payload: PublicationCreateV1, *, idempotency_key: str | None
+) -> PublicationV1:
+    item_id = _xianyu_item_id(payload.listing_url)
+    if item_id is None:
+        raise ApiError(422, "validation_error", "请检查请求字段", {"listing_url": "请填写可识别商品标识的闲鱼详情链接"})
+    try:
+        published_at = utc_timestamp(payload.published_at)
+    except ValueError as exc:
+        raise ApiError(422, "validation_error", "请检查请求字段", {"published_at": str(exc)}) from exc
+
+    fingerprint = request_fingerprint(payload.model_dump())
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if idempotency_key is not None:
+            replay = conn.execute(
+                "SELECT fingerprint, response_json FROM publication_idempotency WHERE key = ?", (idempotency_key,)
+            ).fetchone()
+            if replay is not None:
+                if replay["fingerprint"] != fingerprint:
+                    raise ApiError(409, "idempotency_conflict", "幂等键已用于不同请求")
+                return PublicationV1.model_validate_json(replay["response_json"])
+
+        revision = get_draft_revision(conn, payload.draft_revision_id)
+        existing = _publication_by_item(conn, item_id)
+        if existing is not None:
+            if existing["draft_revision_id"] != revision["id"] or existing["published_at"] != published_at:
+                raise ApiError(409, "publication_item_conflict", "这个闲鱼商品已经登记")
+            publication = _publication_v1(existing)
+        else:
+            timezone_name = conn.execute("SELECT timezone FROM capture_schedule WHERE id = 1").fetchone()["timezone"]
+            try:
+                local_date = datetime.fromisoformat(published_at).astimezone(ZoneInfo(timezone_name)).date()
+                local_date + timedelta(days=6)
+            except OverflowError as exc:
+                raise ApiError(422, "validation_error", "请检查请求字段", {"published_at": "发布时间超出可计算范围"}) from exc
+            now = utc_now_iso()
+            cursor = conn.execute(
+                """
+                INSERT INTO published_listings (
+                    draft_id, model_id, xianyu_url, draft_title_snapshot, draft_version_snapshot,
+                    published_at, created_at, updated_at, draft_revision_id, item_id, publication_timezone
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    revision["draft_id"], revision["model_id"], payload.listing_url, revision["title"],
+                    revision["version_label"], published_at, now, now, revision["id"], item_id, timezone_name,
+                ),
+            )
+            conn.execute(
+                "UPDATE listing_drafts SET status = 'published', updated_at = ? WHERE id = ?",
+                (now, revision["draft_id"]),
+            )
+            publication = _publication_v1(_publication_row(conn, cursor.lastrowid))
+
+        if idempotency_key is not None:
+            conn.execute(
+                "INSERT INTO publication_idempotency VALUES (?, ?, ?, ?)",
+                (idempotency_key, fingerprint, publication.id, publication.model_dump_json()),
+            )
+        return publication
+
+
+def _daily_result_v1(row: sqlite3.Row) -> DailyResultV1:
+    return DailyResultV1(
+        publication_id=str(row["listing_id"]),
+        date=row["record_date"],
+        views=row["views"],
+        wants=row["wants"],
+        new_qualified_buyers=row["valid_inquiries"],
+    )
+
+
+def list_daily_results(db_path: Path, publication_id: str) -> DailyResultsV1:
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        publication = _publication_row(conn, publication_id)
+        rows = conn.execute(
+            "SELECT * FROM test_metrics_daily WHERE listing_id = ? ORDER BY record_date",
+            (publication["id"],),
+        )
+        return DailyResultsV1(
+            publication_id=str(publication["id"]),
+            published_date=_publication_date(publication),
+            timezone=publication["publication_timezone"],
+            items=[_daily_result_v1(row) for row in rows],
+        )
+
+
+def save_daily_result(
+    db_path: Path, publication_id: str, day: date, payload: DailyResultUpsertV1
+) -> DailyResultV1:
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        publication = _publication_row(conn, publication_id)
+        if day < _publication_date(publication):
+            raise ApiError(422, "validation_error", "请检查请求字段", {"date": "记录日期不能早于上架日期"})
+        row = conn.execute(
+            """
+            INSERT INTO test_metrics_daily (listing_id, record_date, views, wants, valid_inquiries, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(listing_id, record_date) DO UPDATE SET
+                views = excluded.views,
+                wants = excluded.wants,
+                valid_inquiries = excluded.valid_inquiries,
+                updated_at = excluded.updated_at
+            RETURNING *
+            """,
+            (publication["id"], day.isoformat(), payload.views, payload.wants, payload.new_qualified_buyers, utc_now_iso()),
+        ).fetchone()
+        return _daily_result_v1(row)
+
+
+def compare_publications(db_path: Path, publication_ids: list[str]) -> list[TrafficComparisonV1]:
+    now = datetime.now(timezone.utc)
+    results = []
+    with get_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        seen = set()
+        for publication_id in publication_ids:
+            publication = _publication_row(conn, publication_id)
+            if publication["id"] in seen:
+                continue
+            seen.add(publication["id"])
+            start = _publication_date(publication)
+            end = min(start.toordinal() + 6, date.max.toordinal())
+            end = date.fromordinal(end)
+            # Legacy records contain an unzoned calendar date; use the prototype's default clock.
+            today = now.astimezone(ZoneInfo(publication["publication_timezone"] or "Asia/Shanghai")).date()
+            rows = conn.execute(
+                """
+                SELECT views, wants, valid_inquiries FROM test_metrics_daily
+                WHERE listing_id = ? AND record_date BETWEEN ? AND ? ORDER BY record_date DESC
+                """,
+                (publication["id"], start.isoformat(), end.isoformat()),
+            ).fetchall()
+            inquiries = [row["valid_inquiries"] for row in rows if row["valid_inquiries"] is not None]
+            results.append(TrafficComparisonV1(
+                publication_id=str(publication["id"]),
+                window_start_date=start,
+                window_end_date=end,
+                qualified_inquiries=sum(inquiries) if inquiries else None,
+                inquiry_days_observed=len(inquiries),
+                days_elapsed=min(7, max(0, (today - start).days + 1)),
+                latest_views=next((row["views"] for row in rows if row["views"] is not None), None),
+                latest_wants=next((row["wants"] for row in rows if row["wants"] is not None), None),
+            ))
+    return results

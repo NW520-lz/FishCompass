@@ -1089,3 +1089,148 @@ def test_v1_generated_draft_can_be_saved_unchanged(test_settings, legacy):
         assert after["revision_id"] != before["revision_id"]
         for field in ("title", "description", "selling_points"):
             assert after[field] == before[field]
+
+
+def create_draft_revision(client):
+    root = draft_model(client)
+    offer = client.put(f"{root}/offer", json=OFFER)
+    job = await_job(client, client.post(f"{root}/drafts", json={
+        "offer_revision_id": offer.json()["offer_revision_id"],
+    }))
+    return job["result"]["draft_id"], job["result"]["revision_id"]
+
+
+def test_v1_comparison_counts_only_first_seven_local_days(client):
+    _, revision = create_draft_revision(client)
+    response = client.post("/api/v1/publications", json={
+        "draft_revision_id": revision, "listing_url": "https://www.goofish.com/item?id=623845",
+        "published_at": "2026-11-01T23:30:00Z",
+    })
+    assert response.status_code == 201, response.text
+    publication_id = response.json()["id"]
+    for day, count in [(2, 0), (8, 4), (9, 8)]:
+        response = client.put(
+            f"/api/v1/publications/{publication_id}/daily-results/2026-11-0{day}",
+            json={"views": None, "wants": None, "new_qualified_buyers": count},
+        )
+        assert response.status_code == 200, response.text
+    alternate = client.post("/api/v1/publications", json={
+        "draft_revision_id": revision, "listing_url": "https://www.goofish.com/item?id=623846",
+        "published_at": "2026-11-03T23:30:00Z",
+    }).json()["id"]
+    params = [("publication_id", publication_id), ("publication_id", alternate)]
+    data = client.get("/api/v1/traffic-comparison", params=params).json()
+    rows = {item["publication_id"]: item for item in data["items"]}
+    row = rows[publication_id]
+    assert row["window_start_date"] == "2026-11-02"
+    assert row["window_end_date"] == "2026-11-08"
+    assert row["qualified_inquiries"] == 4
+    assert row["inquiry_days_observed"] == 2
+    assert rows[alternate]["window_start_date"] == "2026-11-04"
+    assert rows[alternate]["qualified_inquiries"] is None
+
+
+def test_v1_publication_survives_restart_with_exact_revision_and_frozen_timezone(test_settings, monkeypatch):
+    from datetime import datetime, timezone
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.services import test_metrics_service
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 2, 16, 30, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(test_metrics_service, "datetime", FixedClock)
+    with TestClient(create_app(test_settings)) as client:
+        draft_id, revision = create_draft_revision(client)
+        draft_path = f"/api/v1/drafts/{draft_id}"
+        original = client.get(draft_path, params={"revision_id": revision}).json()
+        edit = client.post(f"{draft_path}/revisions", json={
+            "base_revision_id": revision, "title": "Alpha 接入说明更新",
+            "description": "按交付方案提供连接帮助", "selling_points": ["连接帮助"],
+        })
+        assert edit.status_code == 201, edit.text
+        path = "/api/v1/publications"
+        body = {
+            "draft_revision_id": revision, "listing_url": "https://www.goofish.com/item?id=623845&utm_source=app",
+            "published_at": "2026-11-02T07:30:00+08:00",
+        }
+        headers = {"Idempotency-Key": "register"}
+        saved = client.post(path, json=body, headers=headers)
+        assert saved.status_code == 201, saved.text
+        publication = saved.json()
+        assert publication["draft_revision_id"] == revision
+        assert publication["draft_title_snapshot"] == original["title"]
+        assert publication["published_at"] == "2026-11-01T23:30:00+00:00"
+        assert publication["timezone"] == "Asia/Shanghai"
+        assert publication["item_id"] == "623845"
+        variant = {**body, "listing_url": "https://2.taobao.com/item.htm?itemId=623845"}
+        assert client.post(path, json=variant).json() == publication
+        assert client.post(path, json=variant, headers=headers).json()["error"]["code"] == "idempotency_conflict"
+        conflict = client.post(path, json={**variant, "draft_revision_id": edit.json()["revision_id"]})
+        assert conflict.status_code == 409, conflict.text
+        spoof = client.post(path, json={**body, "listing_url": "https://www.goofish.com.evil.test/item?id=623845"})
+        assert spoof.status_code == 422, spoof.text
+        schedule_path = "/api/v1/capture-schedule"
+        schedule = client.get(schedule_path).json()
+        assert client.put(schedule_path, json={**schedule, "timezone": "America/Los_Angeles"}).status_code == 200
+
+        daily_path = f"{path}/{publication['id']}/daily-results"
+        assert client.put(f"{daily_path}/2026-11-01", json={}).status_code == 422
+        assert client.put(f"{daily_path}/2026-11-31", json={}).status_code == 422
+        assert client.put(f"{daily_path}/2026-11-02", json={"new_qualified_buyers": True}).status_code == 422
+        entries = [
+            ("02", {"views": 4, "wants": 2, "new_qualified_buyers": 3}),
+            ("02", {"views": 6, "wants": 2, "new_qualified_buyers": 0}),
+            ("03", {"views": 9, "wants": None}),
+        ]
+        for day, values in entries:
+            response = client.put(f"{daily_path}/2026-11-{day}", json=values)
+            assert response.status_code == 200, response.text
+
+    with TestClient(create_app(test_settings)) as restarted:
+        assert restarted.post(path, json=body, headers=headers).json() == publication
+        assert restarted.get(path).json() == {"items": [publication]}
+        daily = restarted.get(daily_path).json()
+        assert daily["published_date"] == "2026-11-02"
+        assert daily["timezone"] == "Asia/Shanghai"
+        assert [item["new_qualified_buyers"] for item in daily["items"]] == [0, None]
+        comparison = restarted.get("/api/v1/traffic-comparison", params={"publication_id": publication["id"]}).json()
+        assert comparison["items"] == [{
+            "publication_id": publication["id"], "window_start_date": "2026-11-02",
+            "window_end_date": "2026-11-08", "qualified_inquiries": 0, "inquiry_days_observed": 1,
+            "days_elapsed": 2, "latest_views": 9, "latest_wants": 2,
+        }]
+
+
+def test_v1_publications_reads_limited_legacy_snapshot_without_linking_current_revision(client):
+    draft_id, revision = create_draft_revision(client)
+    listing = client.post("/api/listings", json={
+        "draft_id": int(draft_id), "xianyu_url": "https://www.goofish.com/item?id=623845",
+        "published_at": "2026-11-02",
+    }).json()
+    client.put(f"/api/listings/{listing['id']}/metrics/2026-11-02", json={"valid_inquiries": 0})
+    edit = client.post(f"/api/v1/drafts/{draft_id}/revisions", json={
+        "base_revision_id": revision, "title": "Alpha 接入说明更新",
+        "description": "按交付方案提供连接帮助", "selling_points": ["连接帮助"],
+    })
+    assert edit.status_code == 201, edit.text
+    path = "/api/v1/publications"
+    legacy = client.get(path).json()["items"][0]
+    assert legacy["listing_url"] == listing["xianyu_url"]
+    assert legacy["draft_title_snapshot"] == listing["draft_title_snapshot"]
+    assert legacy["draft_version_snapshot"] == listing["draft_version_snapshot"]
+    assert legacy["published_date"] == "2026-11-02"
+    assert legacy["published_at"] is None
+    assert legacy["timezone"] is None
+    assert legacy["draft_revision_id"] is None
+    assert legacy["legacy_snapshot_limited"] is True
+    assert client.get(f"{path}/{legacy['id']}/daily-results").json()["items"][0]["new_qualified_buyers"] == 0
+    duplicate = client.post(path, json={
+        "draft_revision_id": revision, "listing_url": "https://goofish.com/item?id=623845&from=app",
+        "published_at": "2026-11-01T23:30:00Z",
+    })
+    assert duplicate.status_code == 409, duplicate.text

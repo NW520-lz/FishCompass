@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
@@ -461,3 +462,58 @@ class ListingComparisonRowOut(BaseModel):
     valid_inquiries_7d: int | None = None
     latest_record_date: str | None = None
     daily_metrics: list[DailyMetricOut]
+
+
+PublicationCount = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+
+
+class PublicationCreateV1(BaseModel):
+    draft_revision_id: ResourceId
+    listing_url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
+    published_at: str
+
+
+class PublicationV1(BaseModel):
+    id: str
+    draft_id: str
+    draft_revision_id: str | None
+    model_id: str
+    model_name: str
+    item_id: str | None
+    listing_url: str
+    draft_title_snapshot: str
+    draft_version_snapshot: str
+    published_at: str | None
+    published_date: date
+    timezone: str | None
+    legacy_snapshot_limited: bool
+    status: str
+
+
+class DailyResultUpsertV1(BaseModel):
+    views: PublicationCount | None = None
+    wants: PublicationCount | None = None
+    new_qualified_buyers: PublicationCount | None = None
+
+
+class DailyResultV1(DailyResultUpsertV1):
+    publication_id: str
+    date: date
+
+
+class DailyResultsV1(BaseModel):
+    publication_id: str
+    published_date: date
+    timezone: str | None
+    items: list[DailyResultV1]
+
+
+class TrafficComparisonV1(BaseModel):
+    publication_id: str
+    window_start_date: date
+    window_end_date: date
+    qualified_inquiries: int | None
+    inquiry_days_observed: int
+    days_elapsed: int
+    latest_views: PublicationCount | None
+    latest_wants: PublicationCount | None

@@ -247,6 +247,13 @@ CREATE TABLE IF NOT EXISTS draft_revision_idempotency (
     PRIMARY KEY (draft_id, key)
 );
 
+CREATE TABLE IF NOT EXISTS publication_idempotency (
+    key TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    publication_id INTEGER NOT NULL REFERENCES published_listings(id) ON DELETE CASCADE,
+    response_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS test_metrics_daily (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     listing_id INTEGER NOT NULL REFERENCES published_listings(id) ON DELETE CASCADE,
@@ -275,6 +282,14 @@ def init_db(db_path: Path, default_ai_base_url: str = "", default_ai_key: str = 
     with get_connection(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.execute("BEGIN IMMEDIATE")
+        ensure_columns(conn, "published_listings", {
+            "draft_revision_id": "TEXT REFERENCES listing_draft_revisions(id) ON DELETE RESTRICT",
+            "item_id": "TEXT",
+            "publication_timezone": "TEXT",
+        })
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_publication_item ON published_listings (item_id)"
+        )
         ensure_columns(conn, "collection_runs", {
             "observed_at": "TEXT",
             "covered_keywords_json": "TEXT NOT NULL DEFAULT '[]'",

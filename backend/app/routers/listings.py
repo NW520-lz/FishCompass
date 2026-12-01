@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 from datetime import date
-from fastapi import APIRouter, HTTPException, Query, Request
+from typing import Annotated
+
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request
+
+from app.api_errors import ApiError
 
 from app.schemas import (
+    DailyResultUpsertV1,
+    DailyResultV1,
+    DailyResultsV1,
+    PublicationCreateV1,
+    PublicationV1,
+    ResourceId,
+    TrafficComparisonV1,
     DailyMetricOut,
     DailyMetricUpsert,
     ListingComparisonRowOut,
@@ -15,6 +26,11 @@ from app.schemas import (
 )
 from app.services.test_metrics_service import (
     compare_listings_7d,
+    compare_publications,
+    list_daily_results,
+    list_publications,
+    register_publication,
+    save_daily_result,
     create_published_listing,
     delete_published_listing,
     list_daily_metrics,
@@ -105,3 +121,43 @@ def put_listing_metric(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/api/v1/publications")
+def get_publications(request: Request) -> dict[str, list[PublicationV1]]:
+    return {"items": list_publications(request.app.state.settings.db_path)}
+
+
+@router.post("/api/v1/publications", status_code=201)
+def post_publication(
+    request: Request,
+    payload: PublicationCreateV1,
+    idempotency_key: Annotated[str | None, Header(max_length=255)] = None,
+) -> PublicationV1:
+    return register_publication(request.app.state.settings.db_path, payload, idempotency_key=idempotency_key)
+
+
+@router.get("/api/v1/publications/{publication_id}/daily-results")
+def get_publication_daily_results(request: Request, publication_id: ResourceId) -> DailyResultsV1:
+    return list_daily_results(request.app.state.settings.db_path, publication_id)
+
+
+@router.put("/api/v1/publications/{publication_id}/daily-results/{date}")
+def put_publication_daily_result(
+    request: Request,
+    publication_id: ResourceId,
+    record_date: Annotated[str, Path(alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$")],
+    payload: DailyResultUpsertV1,
+) -> DailyResultV1:
+    try:
+        day = date.fromisoformat(record_date)
+    except ValueError as exc:
+        raise ApiError(422, "validation_error", "请检查请求字段", {"date": "请填写有效的自然日日期"}) from exc
+    return save_daily_result(request.app.state.settings.db_path, publication_id, day, payload)
+
+
+@router.get("/api/v1/traffic-comparison")
+def get_traffic_comparison(
+    request: Request, publication_id: Annotated[list[ResourceId], Query(min_length=1)]
+) -> dict[str, list[TrafficComparisonV1]]:
+    return {"items": compare_publications(request.app.state.settings.db_path, publication_id)}
