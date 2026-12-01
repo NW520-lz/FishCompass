@@ -35,7 +35,7 @@ class BrowserItem(BaseModel):
 class BrowserSample(BaseModel):
     page_url: Url
     observed_at: datetime
-    items: list[BrowserItem] = Field(min_length=1, max_length=50)
+    items: list[BrowserItem] = Field(min_length=1, max_length=120)
 
 
 def browser_source(url: str) -> tuple[str, str]:
@@ -128,6 +128,7 @@ def _want_change(latest: dict, history: list[dict], now: datetime) -> int | None
 
 def browser_market_board(
     db_path: Path, *, source: str | None, sort: Literal["trending", "popular", "new"], limit: int,
+    offset: int = 0,
 ) -> dict:
     now = datetime.now(UTC)
     cutoff = (now - timedelta(days=7)).isoformat()
@@ -141,13 +142,10 @@ def browser_market_board(
             (BROWSER_MARKET, cutoff),
         ).fetchall()
         rows = conn.execute(
-            """WITH scope_runs AS (
-                   SELECT id, ROW_NUMBER() OVER (PARTITION BY source ORDER BY observed_at DESC, id DESC) AS position
-                   FROM collection_runs WHERE trigger_type = ? AND observed_at >= ?
-                       AND (? IS NULL OR source = ?)
-               ), candidates AS (
-                   SELECT DISTINCT po.item_id FROM product_observations po JOIN scope_runs s ON s.id = po.run_id
-                   WHERE s.position = 1
+            """WITH candidates AS (
+                   SELECT DISTINCT po.item_id FROM product_observations po
+                   JOIN collection_runs s ON s.id = po.run_id
+                   WHERE s.trigger_type = ? AND s.observed_at >= ? AND (? IS NULL OR s.source = ?)
                )
                SELECT po.*, cr.source AS sample_source,
                    (SELECT MIN(prior.observed_at)
@@ -168,12 +166,17 @@ def browser_market_board(
         for observations in history.values():
             latest = observations[0]
             wants = next((row for row in observations if row["want_count"] is not None), None)
+            price = next((row for row in observations if row["price_fen"] is not None), None)
+            views = next((row for row in observations if row["view_count"] is not None), None)
             delta = _want_change(wants, observations, now) if wants is not None else None
             evidence = wants or latest
             items.append({
                 "item_id": latest["item_id"], "title": latest["title"], "listing_url": latest["url"],
                 "seller_id": next((row["seller_id"] for row in observations if row["seller_id"]), None),
-                "price_fen": latest["price_fen"], "view_count": latest["view_count"],
+                "price_fen": price["price_fen"] if price else None,
+                "price_observed_at": price["observed_at"] if price else None,
+                "view_count": views["view_count"] if views else None,
+                "view_observed_at": views["observed_at"] if views else None,
                 "want_count": evidence["want_count"], "want_observed_at": wants["observed_at"] if wants else None,
                 "want_delta_24h": delta, "observed_at": latest["observed_at"],
                 "first_seen_at": latest["first_seen_at"],
@@ -187,7 +190,14 @@ def browser_market_board(
                 item["want_count"] if item["want_count"] is not None else -1,
                 item["observed_at"],
             ), reverse=True)
-        items = items[:limit]
+        coverage = {
+            "total": len(items),
+            "priced": sum(item["price_fen"] is not None for item in items),
+            "with_wants": sum(item["want_count"] is not None for item in items),
+            "with_views": sum(item["view_count"] is not None for item in items),
+            "with_seller": sum(item["seller_id"] is not None for item in items),
+        }
+        items = items[offset:offset + limit]
         for item in items:
             models = conn.execute(
                 """SELECT m.id, m.name FROM run_model_observations r
@@ -197,4 +207,4 @@ def browser_market_board(
                 (item["evidence_run_id"], item["item_id"]),
             ).fetchall()
             item["models"] = [{"id": str(row["id"]), "name": row["name"]} for row in models]
-    return {"items": items, "sources": [dict(row) for row in sources], "sort": sort}
+    return {"items": items, "sources": [dict(row) for row in sources], "sort": sort, "coverage": coverage}

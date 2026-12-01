@@ -48,8 +48,9 @@ def read_browser_market(
     source: Annotated[str | None, Query(max_length=160)] = None,
     sort: Literal["trending", "popular", "new"] = "trending",
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict:
-    return browser_market_board(request.app.state.settings.db_path, source=source, sort=sort, limit=limit)
+    return browser_market_board(request.app.state.settings.db_path, source=source, sort=sort, limit=limit, offset=offset)
 
 
 def _coverage_keywords(values: list[str] | None) -> list[str]:

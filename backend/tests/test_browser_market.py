@@ -83,3 +83,26 @@ def test_browser_market_validates_sources_and_preserves_frozen_model_evidence(cl
         )
     assert not client.get(BOARD).json()["items"]
     assert _save(client, SEARCH, now, _item("101", 5))["item_count"] == 0
+
+
+def test_expanded_board_preserves_other_pages_and_last_confirmed_fields(client):
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    earlier = now - timedelta(hours=6)
+    items = [_item(str(item_id), item_id) for item_id in range(101, 166)]
+    items[-1]["view_count"] = 400
+    assert _save(client, SEARCH, earlier, *items)["item_count"] == 65
+    _save(client, SEARCH, now, {
+        **_item("165"), "price_fen": None, "view_count": None,
+    })
+
+    params = {"source": "browser-search:seedance", "sort": "popular", "limit": 30}
+    first = client.get(BOARD, params=params).json()
+    second = client.get(BOARD, params={**params, "offset": 30}).json()
+    third = client.get(BOARD, params={**params, "offset": 60}).json()
+    assert first["coverage"] == {"total": 65, "priced": 65, "with_wants": 65, "with_views": 1, "with_seller": 65}
+    assert [len(page["items"]) for page in (first, second, third)] == [30, 30, 5]
+    assert len({item["item_id"] for page in (first, second, third) for item in page["items"]}) == 65
+    latest = first["items"][0]
+    assert (latest["price_fen"], latest["view_count"]) == (990, 400)
+    assert latest["price_observed_at"] == latest["view_observed_at"] == earlier.isoformat()
+    assert latest["observed_at"] == now.isoformat()
