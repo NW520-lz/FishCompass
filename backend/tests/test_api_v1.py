@@ -1170,6 +1170,9 @@ def test_v1_publication_survives_restart_with_exact_revision_and_frozen_timezone
         variant = {**body, "listing_url": "https://2.taobao.com/item.htm?itemId=623845"}
         assert client.post(path, json=variant).json() == publication
         assert client.post(path, json=variant, headers=headers).json()["error"]["code"] == "idempotency_conflict"
+        invalid = client.post(path, json={**body, "listing_url": "https://example.test/item"}, headers=headers)
+        assert invalid.status_code == 409, invalid.text
+        assert invalid.json()["error"]["code"] == "idempotency_conflict"
         conflict = client.post(path, json={**variant, "draft_revision_id": edit.json()["revision_id"]})
         assert conflict.status_code == 409, conflict.text
         spoof = client.post(path, json={**body, "listing_url": "https://www.goofish.com.evil.test/item?id=623845"})
@@ -1234,3 +1237,44 @@ def test_v1_publications_reads_limited_legacy_snapshot_without_linking_current_r
         "published_at": "2026-11-01T23:30:00Z",
     })
     assert duplicate.status_code == 409, duplicate.text
+
+
+def test_v1_publication_reads_and_replaces_legacy_date_aliases(client, test_settings):
+    from app.db import get_connection
+
+    draft_id, _ = create_draft_revision(client)
+    listing = client.post("/api/listings", json={
+        "draft_id": int(draft_id), "xianyu_url": "https://www.goofish.com/item?id=623845",
+        "published_at": "2026-11-02",
+    }).json()
+    with get_connection(test_settings.db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO test_metrics_daily (listing_id, record_date, views, valid_inquiries, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (listing["id"], "2026-11-02", 1, 1, "2026-11-04T00:00:00+00:00"),
+                (listing["id"], "20261102", 6, 0, "2026-11-05T00:00:00+00:00"),
+                (listing["id"], "2026-W45-1", 3, 3, "2026-11-03T00:00:00+00:00"),
+                (listing["id"], "20261103", 9, 2, "2026-11-04T00:00:00+00:00"),
+            ],
+        )
+
+    daily_path = f"/api/v1/publications/{listing['id']}/daily-results"
+    compare = "/api/v1/traffic-comparison"
+    params = {"publication_id": str(listing["id"])}
+    items = client.get(daily_path).json()["items"]
+    assert [(row["date"], row["views"], row["new_qualified_buyers"]) for row in items] == [
+        ("2026-11-02", 6, 0), ("2026-11-03", 9, 2),
+    ]
+    stats = client.get(compare, params=params).json()["items"][0]
+    assert (stats["qualified_inquiries"], stats["inquiry_days_observed"], stats["latest_views"]) == (2, 2, 9)
+    assert client.put(f"{daily_path}/2026-11-02", json={"new_qualified_buyers": 4}).status_code == 200
+    legacy_write = client.put(f"/api/listings/{listing['id']}/metrics/2026W452", json={"valid_inquiries": 0})
+    assert legacy_write.status_code == 200, legacy_write.text
+    assert legacy_write.json()["record_date"] == "2026-11-03"
+    items = client.get(daily_path).json()["items"]
+    assert [(row["date"], row["views"], row["new_qualified_buyers"]) for row in items] == [
+        ("2026-11-02", None, 4), ("2026-11-03", None, 0),
+    ]

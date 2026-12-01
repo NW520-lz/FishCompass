@@ -282,6 +282,9 @@ def init_db(db_path: Path, default_ai_base_url: str = "", default_ai_key: str = 
     with get_connection(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.execute("BEGIN IMMEDIATE")
+        ensure_columns(conn, "test_metrics_daily", {
+            "superseded": "INTEGER NOT NULL DEFAULT 0",
+        })
         ensure_columns(conn, "published_listings", {
             "draft_revision_id": "TEXT REFERENCES listing_draft_revisions(id) ON DELETE RESTRICT",
             "item_id": "TEXT",

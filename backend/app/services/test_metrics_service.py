@@ -175,45 +175,21 @@ def upsert_daily_metric(
     record_date: str,
     payload: DailyMetricUpsert,
 ) -> DailyMetricOut:
-    listing = get_listing_by_id(db_path, listing_id)
-    if listing is None:
-        raise LookupError(f"上架记录 #{listing_id} 不存在")
-
-    pub_date = date.fromisoformat(listing.published_at)
     rec_date = date.fromisoformat(record_date)
-    if rec_date < pub_date:
-        raise ValueError("记录日期不能早于上架日期")
-
-    day_index = (rec_date - pub_date).days + 1
-    now = utc_now_iso()
-
     with get_connection(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO test_metrics_daily (
-                listing_id, record_date, views, wants, valid_inquiries, notes, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(listing_id, record_date) DO UPDATE SET
-                views = excluded.views,
-                wants = excluded.wants,
-                valid_inquiries = excluded.valid_inquiries,
-                notes = excluded.notes,
-                updated_at = excluded.updated_at
-            """,
-            (
-                listing_id,
-                record_date,
-                payload.views,
-                payload.wants,
-                payload.valid_inquiries,
-                payload.notes.strip(),
-                now,
-            ),
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            listing = _publication_row(conn, listing_id)
+        except ApiError as exc:
+            raise LookupError(f"上架记录 #{listing_id} 不存在") from exc
+        pub_date = _publication_date(listing)
+        if rec_date < pub_date:
+            raise ValueError("记录日期不能早于上架日期")
+        row = _write_daily_row(
+            conn, listing_id, rec_date, payload.views, payload.wants, payload.valid_inquiries,
+            notes=payload.notes.strip(),
         )
-        row = conn.execute(
-            "SELECT * FROM test_metrics_daily WHERE listing_id = ? AND record_date = ?",
-            (listing_id, record_date),
-        ).fetchone()
+    day_index = (rec_date - pub_date).days + 1
 
     return DailyMetricOut(
         id=row["id"],
@@ -235,24 +211,21 @@ def list_daily_metrics(db_path: Path, listing_id: int) -> list[DailyMetricOut]:
     pub_date = date.fromisoformat(listing.published_at)
 
     with get_connection(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM test_metrics_daily WHERE listing_id = ? ORDER BY record_date ASC",
-            (listing_id,),
-        ).fetchall()
+        rows = _daily_rows(conn, listing_id)
 
     return [
         DailyMetricOut(
             id=r["id"],
             listing_id=r["listing_id"],
-            record_date=r["record_date"],
-            day_index=(date.fromisoformat(r["record_date"]) - pub_date).days + 1,
+            record_date=day.isoformat(),
+            day_index=(day - pub_date).days + 1,
             views=r["views"],
             wants=r["wants"],
             valid_inquiries=r["valid_inquiries"],
             notes=r["notes"],
             updated_at=r["updated_at"],
         )
-        for r in rows
+        for day, r in sorted(rows.items())
     ]
 
 
@@ -402,14 +375,6 @@ def list_publications(db_path: Path) -> list[PublicationV1]:
 def register_publication(
     db_path: Path, payload: PublicationCreateV1, *, idempotency_key: str | None
 ) -> PublicationV1:
-    item_id = _xianyu_item_id(payload.listing_url)
-    if item_id is None:
-        raise ApiError(422, "validation_error", "请检查请求字段", {"listing_url": "请填写可识别商品标识的闲鱼详情链接"})
-    try:
-        published_at = utc_timestamp(payload.published_at)
-    except ValueError as exc:
-        raise ApiError(422, "validation_error", "请检查请求字段", {"published_at": str(exc)}) from exc
-
     fingerprint = request_fingerprint(payload.model_dump())
     with get_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -421,6 +386,14 @@ def register_publication(
                 if replay["fingerprint"] != fingerprint:
                     raise ApiError(409, "idempotency_conflict", "幂等键已用于不同请求")
                 return PublicationV1.model_validate_json(replay["response_json"])
+
+        item_id = _xianyu_item_id(payload.listing_url)
+        if item_id is None:
+            raise ApiError(422, "validation_error", "请检查请求字段", {"listing_url": "请填写可识别商品标识的闲鱼详情链接"})
+        try:
+            published_at = utc_timestamp(payload.published_at)
+        except ValueError as exc:
+            raise ApiError(422, "validation_error", "请检查请求字段", {"published_at": str(exc)}) from exc
 
         revision = get_draft_revision(conn, payload.draft_revision_id)
         existing = _publication_by_item(conn, item_id)
@@ -462,10 +435,58 @@ def register_publication(
         return publication
 
 
+def _stored_daily_rows(conn: sqlite3.Connection, listing_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        """
+        SELECT * FROM test_metrics_daily WHERE listing_id = ? AND superseded = 0
+        ORDER BY updated_at DESC, id DESC
+        """,
+        (listing_id,),
+    ).fetchall()
+
+
+def _daily_rows(conn: sqlite3.Connection, listing_id: int) -> dict[date, sqlite3.Row]:
+    days: dict[date, sqlite3.Row] = {}
+    for row in _stored_daily_rows(conn, listing_id):
+        days.setdefault(date.fromisoformat(row["record_date"]), row)
+    return days
+
+
+def _write_daily_row(
+    conn: sqlite3.Connection, listing_id: int, day: date,
+    views: int | None, wants: int | None, inquiries: int | None, *, notes: str | None = None,
+) -> sqlite3.Row:
+    canonical = day.isoformat()
+    same_day = [
+        row for row in _stored_daily_rows(conn, listing_id)
+        if date.fromisoformat(row["record_date"]) == day
+    ]
+    if notes is None:
+        notes = same_day[0]["notes"] if same_day else ""
+    conn.executemany(
+        "UPDATE test_metrics_daily SET superseded = 1 WHERE id = ?",
+        [(row["id"],) for row in same_day if row["record_date"] != canonical],
+    )
+    return conn.execute(
+        """
+        INSERT INTO test_metrics_daily (listing_id, record_date, views, wants, valid_inquiries, notes, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(listing_id, record_date) DO UPDATE SET
+            views = excluded.views,
+            wants = excluded.wants,
+            valid_inquiries = excluded.valid_inquiries,
+            notes = excluded.notes,
+            updated_at = excluded.updated_at
+        RETURNING *
+        """,
+        (listing_id, canonical, views, wants, inquiries, notes, utc_now_iso()),
+    ).fetchone()
+
+
 def _daily_result_v1(row: sqlite3.Row) -> DailyResultV1:
     return DailyResultV1(
         publication_id=str(row["listing_id"]),
-        date=row["record_date"],
+        date=date.fromisoformat(row["record_date"]),
         views=row["views"],
         wants=row["wants"],
         new_qualified_buyers=row["valid_inquiries"],
@@ -476,15 +497,12 @@ def list_daily_results(db_path: Path, publication_id: str) -> DailyResultsV1:
     with get_connection(db_path) as conn:
         conn.execute("BEGIN")
         publication = _publication_row(conn, publication_id)
-        rows = conn.execute(
-            "SELECT * FROM test_metrics_daily WHERE listing_id = ? ORDER BY record_date",
-            (publication["id"],),
-        )
+        rows = _daily_rows(conn, publication["id"])
         return DailyResultsV1(
             publication_id=str(publication["id"]),
             published_date=_publication_date(publication),
             timezone=publication["publication_timezone"],
-            items=[_daily_result_v1(row) for row in rows],
+            items=[_daily_result_v1(rows[day]) for day in sorted(rows)],
         )
 
 
@@ -496,19 +514,9 @@ def save_daily_result(
         publication = _publication_row(conn, publication_id)
         if day < _publication_date(publication):
             raise ApiError(422, "validation_error", "请检查请求字段", {"date": "记录日期不能早于上架日期"})
-        row = conn.execute(
-            """
-            INSERT INTO test_metrics_daily (listing_id, record_date, views, wants, valid_inquiries, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(listing_id, record_date) DO UPDATE SET
-                views = excluded.views,
-                wants = excluded.wants,
-                valid_inquiries = excluded.valid_inquiries,
-                updated_at = excluded.updated_at
-            RETURNING *
-            """,
-            (publication["id"], day.isoformat(), payload.views, payload.wants, payload.new_qualified_buyers, utc_now_iso()),
-        ).fetchone()
+        row = _write_daily_row(
+            conn, publication["id"], day, payload.views, payload.wants, payload.new_qualified_buyers,
+        )
         return _daily_result_v1(row)
 
 
@@ -528,13 +536,8 @@ def compare_publications(db_path: Path, publication_ids: list[str]) -> list[Traf
             end = date.fromordinal(end)
             # Legacy records contain an unzoned calendar date; use the prototype's default clock.
             today = now.astimezone(ZoneInfo(publication["publication_timezone"] or "Asia/Shanghai")).date()
-            rows = conn.execute(
-                """
-                SELECT views, wants, valid_inquiries FROM test_metrics_daily
-                WHERE listing_id = ? AND record_date BETWEEN ? AND ? ORDER BY record_date DESC
-                """,
-                (publication["id"], start.isoformat(), end.isoformat()),
-            ).fetchall()
+            daily = _daily_rows(conn, publication["id"])
+            rows = [daily[day] for day in sorted(daily, reverse=True) if start <= day <= end]
             inquiries = [row["valid_inquiries"] for row in rows if row["valid_inquiries"] is not None]
             results.append(TrafficComparisonV1(
                 publication_id=str(publication["id"]),
