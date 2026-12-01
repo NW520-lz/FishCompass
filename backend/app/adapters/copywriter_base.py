@@ -34,6 +34,8 @@ class DraftGenerationInput:
     cover_suggestions: list[str] = field(default_factory=list)
     angle_hint: str = ""
     marketing_only: bool = False
+    allowed_titles: tuple[str, ...] = ()
+    allowed_selling_points: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)

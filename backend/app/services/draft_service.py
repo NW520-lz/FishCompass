@@ -308,7 +308,8 @@ def update_draft(db_path: Path, draft_id: int, payload: DraftUpdateRequest) -> D
             body = append_delivery_facts(payload.body.strip(), facts)
             price = display_price(facts)
             cover = payload.cover_layout_notes.strip()
-            w1 = marketing_warnings(title, strip_delivery_facts(body, facts), *payload.selling_points, cover)
+            validate_edited_copy(facts, title, strip_delivery_facts(body, facts), *payload.selling_points, cover)
+            w1 = ["标题和营销表达需人工核对后再发布"]
             w2 = w3 = []
         conn.execute(
             """
@@ -507,6 +508,41 @@ def marketing_warnings(*suggestions: str) -> list[str]:
     return warnings
 
 
+NEUTRAL_HEADINGS = ("接入说明", "使用说明", "交付说明", "新手配置", "服务说明")
+OFFER_CLAUSE = re.compile(
+    r"支持|提供|包含|承诺|保证|交付|发货|安装|退款|代办|售后|可以|可享|可用|具备|享受|赠送"
+    r"|内置|赠品|包邮|开通|不限|自动|专人|即时|秒到|[无免]需"
+)
+OFFER_CUE = re.compile(r"^(?:支持|提供|包含|可以|可享|具备|享受)+")
+
+
+def offer_phrases(offer: ModelOfferV1) -> tuple[str, ...]:
+    return (*offer.capabilities, offer.delivery_method, offer.usage_limits, offer.after_sales)
+
+
+def validate_edited_copy(
+    offer: ModelOfferV1 | None, *values: str, model_name: str = "",
+) -> None:
+    warnings = []
+    if offer is None:
+        warnings = marketing_warnings(*values)
+    else:
+        phrases = {OFFER_CUE.sub("", value) for value in offer_phrases(offer)}
+        for value in values:
+            for clause in re.split(r"[，。；、！？，!?;\n]+", value):
+                clause = clause.strip()
+                if model_name:
+                    clause = clause.removeprefix(f"{model_name} ").strip()
+                clause = re.sub(r"^按(?:已确认的)?交付方案", "", clause).strip()
+                if clause in NEUTRAL_HEADINGS or OFFER_CUE.sub("", clause) in phrases:
+                    continue
+                warnings.extend(marketing_warnings(clause))
+                if OFFER_CLAUSE.search(clause) and not marketing_warnings(clause):
+                    warnings.append(f"请核对交付方案并修改未确认的功能或承诺：{clause}")
+    if warnings:
+        raise ApiError(422, "draft_copy_needs_changes", "请修改文案中的报价、承诺或发布条件", {"copy": warnings})
+
+
 def prepare_draft(
     db_path: Path, job: Job, *, copywriter: CopywriterAdapter | None = None,
 ) -> Finalize:
@@ -519,13 +555,20 @@ def prepare_draft(
         evidence = require_evidence(conn, model_id, evidence_id) if evidence_id else []
 
     prices = [row["price_fen"] for row in evidence if row["price_fen"] is not None]
+    title_options = tuple(f"{model['name']} {heading}" for heading in NEUTRAL_HEADINGS)
+    angle = job.payload["angle"]
+    if angle in NEUTRAL_HEADINGS:
+        title_options += (f"{title_options[0]}｜{angle}",)
+    else:
+        title_options += (title_options[0],)
+    point_options = (*NEUTRAL_HEADINGS, *offer_phrases(offer))
     payload = DraftGenerationInput(
         model_name=model["name"], category=model["category"],
         supported_features="、".join(offer.capabilities), billing_unit=offer.billing_unit,
         price_tiers=display_price(offer), usage_limits=offer.usage_limits,
         delivery_method=offer.delivery_method, after_sales_policy=offer.after_sales,
         price_band_summary=f"样本标价 {min(prices)} 至 {max(prices)} 分" if prices else "",
-        angle_hint=job.payload["angle"], marketing_only=True,
+        angle_hint=angle, marketing_only=True, allowed_titles=title_options, allowed_selling_points=point_options,
     )
     try:
         generated = (copywriter or configured_copywriter(db_path)).generate(payload)
@@ -533,10 +576,14 @@ def prepare_draft(
         raise ApiError(503, "copywriter_unavailable", "文案生成服务暂不可用，请检查配置后重试") from exc
     title = generated.title.strip()
     suggestions = [point.strip() for point in generated.selling_points[:50] if point.strip()]
-    warnings = marketing_warnings(title, *suggestions)
-    if marketing_warnings(title) or not title:
-        title = f"{model['name']} 接入说明"
-    suggestions = [point for point in suggestions if not marketing_warnings(point)]
+    warnings = [
+        f"请删改未确认的文案建议：{value}"
+        for value in (title, *suggestions)
+        if value and value not in (title_options if value == title else point_options)
+    ]
+    if title not in title_options:
+        title = title_options[0]
+    suggestions = [point for point in suggestions if point in point_options]
     warnings.append("标题和营销表达需人工核对后再发布")
 
     def finalize(conn: sqlite3.Connection) -> dict:
@@ -692,9 +739,12 @@ def save_draft_revision(
             row = conn.execute("SELECT offer_json FROM model_offer_revisions WHERE id = ?", (offer_id,)).fetchone()
             offer = ModelOfferV1.model_validate_json(row["offer_json"])
             description = strip_delivery_facts(description, offer)
-        warnings = marketing_warnings(payload.title, description, *payload.selling_points)
-        if warnings:
-            raise ApiError(422, "draft_copy_needs_changes", "请修改文案中的报价、承诺或发布条件", {"copy": warnings})
+        draft = get_draft_revision(conn, latest["id"])
+        model_name = require_model(conn, draft["model_id"])["name"]
+        validate_edited_copy(
+            offer if offer_id is not None else None, payload.title, description, *payload.selling_points,
+            model_name=model_name,
+        )
         if offer_id is not None:
             description = append_delivery_facts(description, offer)
         warnings = ["标题和营销表达需人工核对后再发布"]

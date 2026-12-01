@@ -1013,3 +1013,37 @@ def test_v1_draft_migrates_current_legacy_copy_once(client, test_settings):
     assert len(after["revisions"]) == 2
     assert after["revisions"][0] == before["revisions"][0]
     assert after["description"] == "编辑后"
+
+
+def test_v1_draft_rejects_unconfirmed_delivery_and_installation(test_settings):
+    from app.adapters.copywriter_base import GeneratedDraftResult
+
+    class FixedCopywriter:
+        def generate(self, payload):
+            return GeneratedDraftResult(
+                title="下单后自动发货", price_display="", body="",
+                selling_points=["支持上门安装", "新手配置"], cover_layout_notes="",
+                generator_source="fixed",
+            )
+
+    with TestClient(create_app(test_settings, copywriter=FixedCopywriter())) as client:
+        root = draft_model(client)
+        offer = client.put(f"{root}/offer", json=OFFER).json()
+        job = await_job(client, client.post(f"{root}/drafts", json={
+            "offer_revision_id": offer["offer_revision_id"], "angle": "新手配置",
+        }))
+        path = f"/api/v1/drafts/{job['result']['draft_id']}"
+        revision = client.get(path).json()
+        assert "自动发货" not in revision["title"]
+        assert revision["selling_points"] == ["新手配置"]
+        assert sum(any(term in warning for term in ("自动发货", "上门安装"))
+                   for warning in revision["compliance_warnings"]) == 2
+
+        edit = {"base_revision_id": revision["revision_id"], "title": "Alpha 接入说明",
+                "description": "按交付方案提供连接帮助", "selling_points": ["连接帮助"]}
+        for changes in ({"title": "下单后自动发货"}, {"selling_points": ["支持上门安装"]},
+                        {"description": "我们可以上门安装"}, {"description": "服务包含视频生成"}):
+            response = client.post(f"{path}/revisions", json={**edit, **changes})
+            assert response.status_code == 422, response.text
+            assert response.json()["error"]["code"] == "draft_copy_needs_changes"
+        assert client.post(f"{path}/revisions", json=edit).status_code == 201
