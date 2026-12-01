@@ -4,22 +4,41 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   ExternalLink,
+  History,
   Link2,
-  Plus,
+  RefreshCw,
   Save,
   Settings,
   Sparkles,
 } from 'lucide-vue-next';
-import { api, ApiError } from '@/api/client';
+import { ApiError, api, pollJobV1 } from '@/api/client';
 import { useToast } from '@/composables/useToast';
+import {
+  formatApiError,
+  formatFenYuanText,
+  formatUtcDisplay,
+  getMissingOfferLabels,
+  jobStatusMeta,
+  toLocalDateInput,
+  toLocalDateTimeInput,
+} from '@/utils/format';
 import type {
   AiSettings,
-  CompetitorInsights,
-  ListingComparisonRow,
-  ListingDraft,
-  MonitoredModel,
+  CaptureRunV1,
+  DailyResultV1,
+  DailyResultsV1,
+  DraftDetailV1,
+  DraftRevisionV1,
+  DraftSummaryV1,
+  ModelOfferResponseV1,
+  ModelV1,
+  PublicationV1,
+  TrafficComparisonV1,
+  V1Job,
 } from '@/types/api';
 import MetricValue from '@/components/MetricValue.vue';
 
@@ -27,17 +46,22 @@ const route = useRoute();
 const router = useRouter();
 const { push } = useToast();
 
-const models = ref<MonitoredModel[]>([]);
-const selectedModelId = ref<number | null>(null);
-const drafts = ref<ListingDraft[]>([]);
-const selectedDraftId = ref<number | null>(null);
-const insights = ref<CompetitorInsights | null>(null);
-const comparisons = ref<ListingComparisonRow[]>([]);
+const models = ref<ModelV1[]>([]);
+const selectedModelId = ref<string | null>(null);
+const offerMeta = ref<ModelOfferResponseV1 | null>(null);
+const drafts = ref<DraftSummaryV1[]>([]);
+const currentDraftDetail = ref<DraftDetailV1 | null>(null);
+const viewingRevision = ref<DraftRevisionV1 | null>(null);
+const marketEvidenceRuns = ref<CaptureRunV1[]>([]);
+const selectedEvidenceRunId = ref('');
+const angleHint = ref('');
+const draftJob = ref<V1Job<{ draft_id?: string; revision_id?: string }> | null>(null);
+const busyDraft = ref(false);
+const busySaveRevision = ref(false);
+const revisionConflict = ref(false);
+
 const aiSettings = ref<AiSettings | null>(null);
 const showAiSettings = ref(false);
-const busyDraft = ref(false);
-const angleHint = ref('');
-
 const aiForm = reactive({
   base_url: '',
   api_key: '',
@@ -46,87 +70,235 @@ const aiForm = reactive({
 });
 
 const draftForm = reactive({
-  version_label: '',
   title: '',
-  price_display: '',
+  description: '',
   selling_points_text: '',
-  body: '',
-  cover_layout_notes: '',
-  status: 'draft' as 'draft' | 'published' | 'archived',
 });
 
+const publications = ref<PublicationV1[]>([]);
+const selectedCompareIds = ref<string[]>([]);
+const comparisonByPubId = ref<Record<string, TrafficComparisonV1>>({});
+const expandedPubId = ref<string | null>(null);
+const dailyResultsByPubId = ref<Record<string, DailyResultsV1>>({});
+const loadingDailyPubId = ref<string | null>(null);
+
 const bindForm = reactive({
-  draft_id: 0,
-  xianyu_url: '',
-  published_at: new Date().toISOString().slice(0, 10),
-  notes: '',
+  draft_revision_id: '',
+  listing_url: '',
+  published_at_local: toLocalDateTimeInput(),
 });
 
 const metricForm = reactive({
-  listing_id: 0,
-  record_date: new Date().toISOString().slice(0, 10),
-  views: '' as string,
-  wants: '' as string,
-  valid_inquiries: '' as string,
-  notes: '',
+  publication_id: '',
+  record_date: toLocalDateInput(),
+  views: '',
+  wants: '',
+  new_qualified_buyers: '',
 });
 
 const selectedModel = computed(
-  () => models.value.find((m) => m.id === selectedModelId.value) || null
+  () => models.value.find((m) => m.id === selectedModelId.value) ?? null
 );
 
-const currentDraft = computed(
-  () => drafts.value.find((d) => d.id === selectedDraftId.value) || null
+const isModelReadyToGenerate = computed(() =>
+  Boolean(
+    selectedModel.value &&
+      selectedModel.value.integration_status === 'connected' &&
+      offerMeta.value?.offer_complete &&
+      offerMeta.value?.offer_revision_id
+  )
 );
 
-function syncDraftForm(draft: ListingDraft | null) {
-  if (!draft) {
-    draftForm.version_label = '';
+const readinessMissingItems = computed(() => {
+  const missing: string[] = [];
+  if (selectedModel.value && selectedModel.value.integration_status !== 'connected') {
+    missing.push('我方尚未接入该模型');
+  }
+  missing.push(...getMissingOfferLabels(offerMeta.value?.offer ?? null));
+  return missing;
+});
+
+const activeDisplayedRevision = computed<DraftRevisionV1 | null>(
+  () => viewingRevision.value ?? currentDraftDetail.value
+);
+
+const isViewingHistorical = computed(() =>
+  Boolean(
+    viewingRevision.value &&
+      currentDraftDetail.value &&
+      viewingRevision.value.revision_id !== currentDraftDetail.value.latest_revision_id
+  )
+);
+
+const draftRevisionOptions = computed(() => {
+  const options: Array<{ revision_id: string; label: string }> = [];
+  const seen = new Set<string>();
+
+  if (currentDraftDetail.value) {
+    currentDraftDetail.value.revisions.forEach((rev, idx) => {
+      if (seen.has(rev.revision_id)) return;
+      seen.add(rev.revision_id);
+      const isLatest = rev.revision_id === currentDraftDetail.value?.latest_revision_id;
+      options.push({
+        revision_id: rev.revision_id,
+        label: `${currentDraftDetail.value?.version_label} · Rev #${idx + 1}${isLatest ? '（最新）' : ''} · ${rev.title.slice(0, 14)}`,
+      });
+    });
+  }
+
+  for (const d of drafts.value) {
+    if (seen.has(d.latest_revision_id)) continue;
+    seen.add(d.latest_revision_id);
+    options.push({
+      revision_id: d.latest_revision_id,
+      label: `${d.version_label} · 最新 (${d.latest_revision_id.slice(0, 8)}) · ${d.title.slice(0, 14)}`,
+    });
+  }
+  return options;
+});
+
+const selectedMetricPublication = computed(
+  () => publications.value.find((p) => p.id === metricForm.publication_id) ?? null
+);
+
+const comparisonRows = computed(() => {
+  const rows = publications.value.map((pub) => ({
+    publication: pub,
+    selected: selectedCompareIds.value.includes(pub.id),
+    metrics: comparisonByPubId.value[pub.id] ?? null,
+  }));
+
+  rows.sort((a, b) => {
+    const aSel = a.selected ? 0 : 1;
+    const bSel = b.selected ? 0 : 1;
+    if (aSel !== bSel) return aSel - bSel;
+
+    const aInq = a.metrics?.qualified_inquiries ?? null;
+    const bInq = b.metrics?.qualified_inquiries ?? null;
+    if ((aInq === null) !== (bInq === null)) return aInq === null ? 1 : -1;
+    if (aInq !== null && bInq !== null && aInq !== bInq) return bInq - aInq;
+
+    const aWants = a.metrics?.latest_wants ?? null;
+    const bWants = b.metrics?.latest_wants ?? null;
+    if ((aWants === null) !== (bWants === null)) return aWants === null ? 1 : -1;
+    if (aWants !== null && bWants !== null && aWants !== bWants) return bWants - aWants;
+
+    return b.publication.published_date.localeCompare(a.publication.published_date);
+  });
+  return rows;
+});
+
+function syncDraftForm(rev: DraftRevisionV1 | null) {
+  if (!rev) {
     draftForm.title = '';
-    draftForm.price_display = '';
+    draftForm.description = '';
     draftForm.selling_points_text = '';
-    draftForm.body = '';
-    draftForm.cover_layout_notes = '';
-    draftForm.status = 'draft';
     return;
   }
-  draftForm.version_label = draft.version_label;
-  draftForm.title = draft.title;
-  draftForm.price_display = draft.price_display;
-  draftForm.selling_points_text = draft.selling_points.join('\n');
-  draftForm.body = draft.body;
-  draftForm.cover_layout_notes = draft.cover_layout_notes;
-  draftForm.status = draft.status;
-  bindForm.draft_id = draft.id;
+  draftForm.title = rev.title;
+  draftForm.description = rev.description;
+  draftForm.selling_points_text = rev.selling_points.join('\n');
 }
 
-async function loadModelWorkspace(modelId: number) {
-  const [draftList, samplesResp, cmpList] = await Promise.all([
-    api.getDrafts(modelId),
-    api.getModelSamples(modelId),
-    api.getListingsCompare(),
-  ]);
-  drafts.value = draftList;
-  insights.value = samplesResp.insights;
-  comparisons.value = cmpList;
+async function selectDraft(draftId: string) {
+  try {
+    const detail = await api.getDraftDetailV1(draftId);
+    currentDraftDetail.value = detail;
+    viewingRevision.value = null;
+    revisionConflict.value = false;
+    syncDraftForm(detail);
+    bindForm.draft_revision_id = detail.latest_revision_id;
+  } catch (err) {
+    push(formatApiError(err, '读取草稿详情失败'), 'error');
+  }
+}
 
-  if (draftList.length > 0) {
-    selectedDraftId.value = draftList[0].id;
-    syncDraftForm(draftList[0]);
+async function selectRevision(revisionId: string) {
+  if (!currentDraftDetail.value) return;
+  if (revisionId === currentDraftDetail.value.latest_revision_id) {
+    viewingRevision.value = null;
+    syncDraftForm(currentDraftDetail.value);
+    bindForm.draft_revision_id = currentDraftDetail.value.latest_revision_id;
+    return;
+  }
+  try {
+    const rev = await api.getDraftRevisionV1(currentDraftDetail.value.draft_id, revisionId);
+    viewingRevision.value = rev;
+    syncDraftForm(rev);
+    bindForm.draft_revision_id = rev.revision_id;
+  } catch (err) {
+    push(formatApiError(err, '读取历史修订失败'), 'error');
+  }
+}
+
+async function loadModelWorkspace(modelId: string) {
+  revisionConflict.value = false;
+  draftJob.value = null;
+  try {
+    const [offerRes, draftsRes, marketRunsRes] = await Promise.all([
+      api.getModelOfferV1(modelId),
+      api.getModelDraftsV1(modelId),
+      api.getCaptureRunsV1('market'),
+    ]);
+    if (selectedModelId.value !== modelId) return;
+    offerMeta.value = offerRes;
+    drafts.value = draftsRes.items;
+    marketEvidenceRuns.value = marketRunsRes.items.filter((r) => r.status === 'succeeded');
+    if (
+      selectedEvidenceRunId.value &&
+      !marketEvidenceRuns.value.some((r) => r.id === selectedEvidenceRunId.value)
+    ) {
+      selectedEvidenceRunId.value = '';
+    }
+
+    if (draftsRes.items.length > 0) {
+      await selectDraft(draftsRes.items[0].draft_id);
+    } else {
+      currentDraftDetail.value = null;
+      viewingRevision.value = null;
+      syncDraftForm(null);
+      bindForm.draft_revision_id = '';
+    }
+  } catch (err) {
+    push(formatApiError(err, '加载模型草稿工作区失败'), 'error');
+  }
+}
+
+async function loadTrafficComparison() {
+  if (!selectedCompareIds.value.length) {
+    comparisonByPubId.value = {};
+    return;
+  }
+  try {
+    const res = await api.getTrafficComparisonV1(selectedCompareIds.value);
+    comparisonByPubId.value = Object.fromEntries(res.items.map((item) => [item.publication_id, item]));
+  } catch (err) {
+    push(formatApiError(err, '加载 7 天测款对比失败'), 'error');
+  }
+}
+
+async function loadPublicationsAndComparison(preferredSelectId?: string) {
+  const res = await api.getPublicationsV1();
+  publications.value = res.items;
+
+  const validIds = new Set(res.items.map((p) => p.id));
+  const kept = selectedCompareIds.value.filter((id) => validIds.has(id));
+  if (!kept.length && res.items.length) {
+    selectedCompareIds.value = res.items.map((p) => p.id);
+  } else if (preferredSelectId && validIds.has(preferredSelectId) && !kept.includes(preferredSelectId)) {
+    selectedCompareIds.value = [...kept, preferredSelectId];
   } else {
-    selectedDraftId.value = null;
-    syncDraftForm(null);
+    selectedCompareIds.value = kept;
   }
 
-  if (cmpList.length > 0 && !metricForm.listing_id) {
-    metricForm.listing_id = cmpList[0].listing.id;
+  if (preferredSelectId && validIds.has(preferredSelectId)) {
+    metricForm.publication_id = preferredSelectId;
+  } else if (!metricForm.publication_id || !validIds.has(metricForm.publication_id)) {
+    metricForm.publication_id = res.items[0]?.id ?? '';
   }
+
+  await loadTrafficComparison();
 }
-
-watch(selectedDraftId, (id) => {
-  const found = drafts.value.find((d) => d.id === id) || null;
-  syncDraftForm(found);
-});
 
 watch(selectedModelId, (id) => {
   if (id !== null) {
@@ -135,27 +307,31 @@ watch(selectedModelId, (id) => {
 });
 
 onMounted(async () => {
-  const [modelList, aiCfg, cmpList] = await Promise.all([
-    api.getModels(),
-    api.getAiSettings(),
-    api.getListingsCompare(),
-  ]);
-  models.value = modelList;
-  aiSettings.value = aiCfg;
-  aiForm.base_url = aiCfg.base_url;
-  aiForm.model_name = aiCfg.model_name;
-  aiForm.temperature = aiCfg.temperature;
-  comparisons.value = cmpList;
-  if (cmpList.length > 0) {
-    metricForm.listing_id = cmpList[0].listing.id;
-  }
+  try {
+    const [modelsRes, aiCfg] = await Promise.all([
+      api.getModelsV1(),
+      api.getAiSettings(),
+    ]);
+    models.value = modelsRes.items;
+    aiSettings.value = aiCfg;
+    aiForm.base_url = aiCfg.base_url;
+    aiForm.model_name = aiCfg.model_name;
+    aiForm.temperature = aiCfg.temperature;
 
-  const qModelId = Number(route.query.modelId);
-  if (qModelId && modelList.some((m) => m.id === qModelId)) {
-    selectedModelId.value = qModelId;
-  } else if (modelList.length > 0) {
-    const firstReady = modelList.find((m) => m.readiness.ready) || modelList[0];
-    selectedModelId.value = firstReady.id;
+    await loadPublicationsAndComparison();
+
+    const qModelId = typeof route.query.modelId === 'string' ? route.query.modelId : '';
+    if (qModelId && modelsRes.items.some((m) => m.id === qModelId)) {
+      selectedModelId.value = qModelId;
+    } else if (modelsRes.items.length > 0) {
+      const firstReady =
+        modelsRes.items.find(
+          (m) => m.integration_status === 'connected' && m.offer_complete
+        ) ?? modelsRes.items[0];
+      selectedModelId.value = firstReady.id;
+    }
+  } catch (err) {
+    push(formatApiError(err, '初始化草稿与测款页面失败'), 'error');
   }
 });
 
@@ -171,72 +347,74 @@ async function handleSaveAiSettings() {
     push('AI 模型配置已保存', 'success');
     showAiSettings.value = false;
   } catch (err) {
-    push(err instanceof Error ? err.message : '保存 AI 配置失败', 'error');
+    push(formatApiError(err, '保存 AI 配置失败'), 'error');
   }
 }
 
 async function handleGenerateDraft() {
-  if (!selectedModel.value) return;
+  if (!selectedModel.value || !offerMeta.value?.offer_revision_id) return;
   busyDraft.value = true;
+  revisionConflict.value = false;
   try {
-    const created = await api.generateDraft(selectedModel.value.id, {
-      angle_hint: angleHint.value,
+    const { job_id } = await api.generateDraftV1(selectedModel.value.id, {
+      offer_revision_id: offerMeta.value.offer_revision_id,
+      evidence_run_id: selectedEvidenceRunId.value || null,
+      angle: angleHint.value.trim(),
     });
-    angleHint.value = '';
-    drafts.value = await api.getDrafts(selectedModel.value.id);
-    selectedDraftId.value = created.id;
-    syncDraftForm(created);
-    push(`已生成草稿 ${created.version_label}`, 'success');
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 422) {
-      push(err.message, 'error');
-    } else {
-      push(err instanceof Error ? err.message : '生成草稿失败', 'error');
+    draftJob.value = { id: job_id, kind: 'generate_draft', status: 'queued', result: null, error: null };
+
+    const finished = await pollJobV1<{ draft_id?: string; revision_id?: string }>(job_id, {
+      onUpdate: (job) => {
+        draftJob.value = job;
+      },
+    });
+    if (finished.status === 'failed') {
+      push(finished.error?.message || '生成草稿失败', 'error');
+      return;
     }
+
+    angleHint.value = '';
+    const draftsRes = await api.getModelDraftsV1(selectedModel.value.id);
+    drafts.value = draftsRes.items;
+    const generatedDraftId = finished.result?.draft_id ?? draftsRes.items[0]?.draft_id;
+    if (generatedDraftId) {
+      await selectDraft(generatedDraftId);
+    }
+    push('已生成新草稿', 'success');
+  } catch (err) {
+    push(formatApiError(err, '生成草稿失败'), 'error');
   } finally {
     busyDraft.value = false;
   }
 }
 
-async function handleSaveDraft(asNewVersion = false) {
-  if (!selectedModel.value) return;
+async function handleSaveRevision() {
+  if (!currentDraftDetail.value || !selectedModel.value || isViewingHistorical.value) return;
   const sellingPoints = draftForm.selling_points_text
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean);
+
+  busySaveRevision.value = true;
+  revisionConflict.value = false;
   try {
-    if (asNewVersion || !selectedDraftId.value) {
-      const created = await api.createManualDraft(selectedModel.value.id, {
-        version_label: asNewVersion
-          ? `${draftForm.version_label || 'v1'}-copy`
-          : draftForm.version_label || 'v1',
-        title: draftForm.title,
-        price_display: draftForm.price_display,
-        body: draftForm.body,
-        selling_points: sellingPoints,
-        cover_layout_notes: draftForm.cover_layout_notes,
-        status: draftForm.status,
-      });
-      drafts.value = await api.getDrafts(selectedModel.value.id);
-      selectedDraftId.value = created.id;
-      syncDraftForm(created);
-      push(`已保存新草稿版本 ${created.version_label}`, 'success');
-    } else {
-      const updated = await api.updateDraft(selectedDraftId.value, {
-        version_label: draftForm.version_label,
-        title: draftForm.title,
-        price_display: draftForm.price_display,
-        body: draftForm.body,
-        selling_points: sellingPoints,
-        cover_layout_notes: draftForm.cover_layout_notes,
-        status: draftForm.status,
-      });
-      drafts.value = await api.getDrafts(selectedModel.value.id);
-      syncDraftForm(updated);
-      push('草稿修改已保存', 'success');
-    }
+    await api.saveDraftRevisionV1(currentDraftDetail.value.draft_id, {
+      base_revision_id: currentDraftDetail.value.latest_revision_id,
+      title: draftForm.title.trim(),
+      description: draftForm.description.trim(),
+      selling_points: sellingPoints,
+    });
+    const draftsRes = await api.getModelDraftsV1(selectedModel.value.id);
+    drafts.value = draftsRes.items;
+    await selectDraft(currentDraftDetail.value.draft_id);
+    push('已保存为新草稿修订', 'success');
   } catch (err) {
-    push(err instanceof Error ? err.message : '保存草稿失败', 'error');
+    if (err instanceof ApiError && err.code === 'draft_revision_conflict') {
+      revisionConflict.value = true;
+    }
+    push(formatApiError(err, '保存草稿修订失败'), 'error');
+  } finally {
+    busySaveRevision.value = false;
   }
 }
 
@@ -249,31 +427,32 @@ async function copyText(text: string, label: string) {
   }
 }
 
-async function handleBindListing() {
-  if (!bindForm.draft_id) {
-    push('请先选择要关联的草稿版本', 'error');
+async function handleBindPublication() {
+  if (!bindForm.draft_revision_id) {
+    push('请先选择要绑定的草稿修订版本', 'error');
+    return;
+  }
+  const parsedTime = new Date(bindForm.published_at_local);
+  if (!bindForm.published_at_local || Number.isNaN(parsedTime.getTime())) {
+    push('请填写有效的上架时间', 'error');
     return;
   }
   try {
-    const created = await api.createListing({
-      draft_id: bindForm.draft_id,
-      xianyu_url: bindForm.xianyu_url,
-      published_at: bindForm.published_at,
-      status: 'active',
-      notes: bindForm.notes,
+    const created = await api.createPublicationV1({
+      draft_revision_id: bindForm.draft_revision_id,
+      listing_url: bindForm.listing_url.trim(),
+      published_at: parsedTime.toISOString(),
     });
-    bindForm.xianyu_url = '';
-    bindForm.notes = '';
-    comparisons.value = await api.getListingsCompare();
-    metricForm.listing_id = created.id;
-    push('已关联线上闲鱼商品链接', 'success');
+    bindForm.listing_url = '';
+    await loadPublicationsAndComparison(created.id);
+    push('已登记线上闲鱼商品链接', 'success');
   } catch (err) {
-    push(err instanceof Error ? err.message : '关联上架链接失败', 'error');
+    push(formatApiError(err, '登记上架链接失败'), 'error');
   }
 }
 
-function parseOptionalCount(raw: string): number | null {
-  const trimmed = raw.trim();
+function parseOptionalCount(raw: string | number): number | null {
+  const trimmed = String(raw ?? '').trim();
   if (trimmed === '') return null;
   const parsed = Number(trimmed);
   if (!Number.isInteger(parsed) || parsed < 0) {
@@ -282,23 +461,75 @@ function parseOptionalCount(raw: string): number | null {
   return parsed;
 }
 
-async function handleSaveMetric() {
-  if (!metricForm.listing_id) {
-    push('请先选择或关联一条已上架商品链接', 'error');
+async function handleSaveDailyResult() {
+  if (!metricForm.publication_id) {
+    push('请先选择或登记一条已上架商品链接', 'error');
     return;
   }
   try {
-    await api.upsertDailyMetric(metricForm.listing_id, metricForm.record_date, {
+    await api.upsertPublicationDailyResultV1(metricForm.publication_id, metricForm.record_date, {
       views: parseOptionalCount(metricForm.views),
       wants: parseOptionalCount(metricForm.wants),
-      valid_inquiries: parseOptionalCount(metricForm.valid_inquiries),
-      notes: metricForm.notes,
+      new_qualified_buyers: parseOptionalCount(metricForm.new_qualified_buyers),
     });
-    comparisons.value = await api.getListingsCompare();
+    dailyResultsByPubId.value[metricForm.publication_id] =
+      await api.getPublicationDailyResultsV1(metricForm.publication_id);
+    if (!selectedCompareIds.value.includes(metricForm.publication_id)) {
+      selectedCompareIds.value = [...selectedCompareIds.value, metricForm.publication_id];
+    }
+    await loadTrafficComparison();
     push(`已保存 ${metricForm.record_date} 测款数据`, 'success');
   } catch (err) {
-    push(err instanceof Error ? err.message : '保存测款数据失败', 'error');
+    push(formatApiError(err, '保存测款数据失败'), 'error');
   }
+}
+
+async function toggleCompareSelection(pubId: string) {
+  if (selectedCompareIds.value.includes(pubId)) {
+    selectedCompareIds.value = selectedCompareIds.value.filter((id) => id !== pubId);
+  } else {
+    selectedCompareIds.value = [...selectedCompareIds.value, pubId];
+  }
+  await loadTrafficComparison();
+}
+
+async function selectAllCompare() {
+  selectedCompareIds.value = publications.value.map((p) => p.id);
+  await loadTrafficComparison();
+}
+
+async function selectModelCompareOnly() {
+  if (!selectedModel.value) return;
+  const matching = publications.value
+    .filter((p) => p.model_id === selectedModel.value?.id)
+    .map((p) => p.id);
+  selectedCompareIds.value = matching;
+  await loadTrafficComparison();
+}
+
+async function toggleDailyBreakdown(pubId: string) {
+  if (expandedPubId.value === pubId) {
+    expandedPubId.value = null;
+    return;
+  }
+  expandedPubId.value = pubId;
+  loadingDailyPubId.value = pubId;
+  try {
+    dailyResultsByPubId.value[pubId] = await api.getPublicationDailyResultsV1(pubId);
+  } catch (err) {
+    push(formatApiError(err, '读取每日明细失败'), 'error');
+  } finally {
+    loadingDailyPubId.value = null;
+  }
+}
+
+function prefillDailyEntry(pubId: string, item: DailyResultV1) {
+  metricForm.publication_id = pubId;
+  metricForm.record_date = item.date;
+  metricForm.views = item.views === null ? '' : String(item.views);
+  metricForm.wants = item.wants === null ? '' : String(item.wants);
+  metricForm.new_qualified_buyers =
+    item.new_qualified_buyers === null ? '' : String(item.new_qualified_buyers);
 }
 </script>
 
@@ -308,7 +539,7 @@ async function handleSaveMetric() {
       <div>
         <h1 class="page-title">草稿与测款</h1>
         <p class="page-subtitle">
-          仅对已接入且补全交付规格的模型生成合规草稿；手动上架后按闲鱼链接记录每日数据，统一比较前 7 天有效咨询。
+          基于已接入模型与已确认交付方案生成不可变修订草稿；手动上架后登记闲鱼链接与草稿修订，按上架前 7 个自然日比较有效咨询。
         </p>
       </div>
       <button type="button" class="btn" @click="showAiSettings = !showAiSettings">
@@ -347,7 +578,7 @@ async function handleSaveMetric() {
 
     <div v-if="!models.length" class="empty-state">
       <h3>尚无监控模型</h3>
-      <p>请先在「模型与采集设置」创建模型，或去「机会榜」加载离线演示数据。</p>
+      <p>请先在「模型与采集设置」创建模型，或去「机会榜」一键初始化离线演示数据。</p>
       <button type="button" class="btn btn-primary" @click="router.push('/')">前往机会榜</button>
     </div>
 
@@ -372,18 +603,18 @@ async function handleSaveMetric() {
                 <span
                   class="badge"
                   :class="
-                    m.readiness.ready
+                    m.integration_status === 'connected' && m.offer_complete
                       ? 'badge-success'
-                      : m.is_integrated
+                      : m.integration_status === 'connected'
                         ? 'badge-warning'
                         : 'badge-neutral'
                   "
                 >
                   {{
-                    m.readiness.ready
+                    m.integration_status === 'connected' && m.offer_complete
                       ? '可生成草稿'
-                      : m.is_integrated
-                        ? `待补 ${m.readiness.missing_items.length} 项`
+                      : m.integration_status === 'connected'
+                        ? '待补交付方案'
                         : '未接入观察中'
                   }}
                 </span>
@@ -392,183 +623,294 @@ async function handleSaveMetric() {
           </div>
         </aside>
 
-        <!-- Right Draft Editor + Competitor Insights -->
+        <!-- Right Draft Generator & Revision Editor -->
         <section v-if="selectedModel" class="stack-md">
           <!-- Readiness Gate Banner -->
           <div
             class="banner"
-            :class="selectedModel.readiness.ready ? 'banner-info' : 'banner-warning'"
+            :class="isModelReadyToGenerate ? 'banner-info' : 'banner-warning'"
           >
             <div class="row-wrap">
-              <CheckCircle2 v-if="selectedModel.readiness.ready" :size="16" />
+              <CheckCircle2 v-if="isModelReadyToGenerate" :size="16" />
               <AlertTriangle v-else :size="16" />
-              <template v-if="selectedModel.readiness.ready">
+              <template v-if="isModelReadyToGenerate">
                 <span>
-                  <strong>{{ selectedModel.name }}</strong> 已接入且交付与合规项齐全，可生成或编辑上架草稿。
+                  <strong>{{ selectedModel.name }}</strong> 已接入且交付方案齐全（版本
+                  <span class="mono">{{ offerMeta?.offer_revision_id?.slice(0, 8) }}</span>），可生成合规草稿。
                 </span>
               </template>
               <template v-else>
                 <span>
                   <strong>{{ selectedModel.name }} 暂不可生成草稿：</strong>缺少
-                  {{ selectedModel.readiness.missing_items.join('、') }}
+                  {{ readinessMissingItems.join('、') }}
                 </span>
               </template>
             </div>
             <button
               type="button"
               class="btn btn-sm"
-              @click="router.push('/models?tab=models')"
+              @click="router.push({ path: '/models', query: { tab: 'models', editModelId: selectedModel.id } })"
             >
-              去补齐模型规格
+              去配置 / 补齐交付方案
             </button>
           </div>
 
-          <!-- Competitor Insights & Confirmed Spec Summary -->
+          <!-- Confirmed Offer Facts Summary -->
           <div class="panel panel-body stack-sm">
             <div class="row-wrap" style="justify-content: space-between">
-              <strong style="font-size: 13px">同行关键词与我方已确认规格</strong>
-              <span class="muted-text">草稿定价与承诺仅读取下方已确认字段</span>
-            </div>
-            <div v-if="insights" class="row-wrap">
-              <span class="muted-text">同行高频词：</span>
-              <span v-for="kw in insights.top_keywords.slice(0, 6)" :key="kw" class="badge badge-neutral">
-                {{ kw }}
-              </span>
-              <span v-for="sp in insights.selling_points.slice(0, 3)" :key="sp" class="badge badge-info">
-                {{ sp }}
+              <strong style="font-size: 13px">我方已确认交付方案（草稿事实基线）</strong>
+              <span class="muted-text">
+                生成详情的售价、功能、交付、限制和售后严格读取此处已保存版本
               </span>
             </div>
-            <div class="confirmed-grid">
-              <div><span class="muted-text">计费：</span>{{ selectedModel.billing_unit || '未填' }}</div>
-              <div><span class="muted-text">售价：</span>{{ selectedModel.price_tiers || '未填' }}</div>
-              <div><span class="muted-text">交付：</span>{{ selectedModel.delivery_method || '未填' }}</div>
-              <div><span class="muted-text">限制：</span>{{ selectedModel.usage_limits || '未填' }}</div>
+            <div v-if="offerMeta?.offer" class="confirmed-grid">
+              <div>
+                <span class="muted-text">支持功能：</span>
+                {{ offerMeta.offer.capabilities.join('、') || '未填' }}
+              </div>
+              <div>
+                <span class="muted-text">售价：</span>
+                {{
+                  offerMeta.offer.price_fen !== null
+                    ? formatFenYuanText(offerMeta.offer.price_fen)
+                    : '未填'
+                }}
+              </div>
+              <div><span class="muted-text">计费单位：</span>{{ offerMeta.offer.billing_unit || '未填' }}</div>
+              <div><span class="muted-text">交付方式：</span>{{ offerMeta.offer.delivery_method || '未填' }}</div>
+              <div><span class="muted-text">使用限制：</span>{{ offerMeta.offer.usage_limits || '未填' }}</div>
+              <div><span class="muted-text">售后约定：</span>{{ offerMeta.offer.after_sales || '未填' }}</div>
+              <div>
+                <span class="muted-text">发布条件：</span>
+                {{ offerMeta.offer.publication_requirements_confirmed ? '已确认' : '未确认' }}
+              </div>
             </div>
+            <div v-else class="muted-text">尚未填写该模型的交付方案。</div>
           </div>
 
-          <!-- Draft Generator & Multi-Version Editor -->
+          <!-- Draft Generator & Immutable Revision Editor -->
           <div class="panel panel-body stack-md">
             <div class="row-wrap" style="justify-content: space-between">
               <div class="row-wrap">
-                <h2 class="panel-title">上架草稿版本（{{ drafts.length }}）</h2>
+                <h2 class="panel-title">上架草稿（{{ drafts.length }}）</h2>
                 <button
                   v-for="d in drafts"
-                  :key="d.id"
+                  :key="d.draft_id"
                   type="button"
                   class="btn btn-sm"
-                  :class="{ 'btn-primary': d.id === selectedDraftId }"
-                  @click="selectedDraftId = d.id"
+                  :class="{ 'btn-primary': d.draft_id === currentDraftDetail?.draft_id }"
+                  @click="selectDraft(d.draft_id)"
                 >
-                  {{ d.version_label }}
+                  {{ d.version_label }} · {{ d.title.slice(0, 12) }}
                 </button>
               </div>
 
               <div class="row-wrap">
+                <select
+                  v-model="selectedEvidenceRunId"
+                  class="select"
+                  style="width: auto; min-width: 190px"
+                  aria-label="可选参考市场证据批次"
+                >
+                  <option value="">不指定市场证据批次</option>
+                  <option v-for="r in marketEvidenceRuns" :key="r.id" :value="r.id">
+                    市场批次 #{{ r.id }} · {{ r.source_name }}
+                  </option>
+                </select>
                 <input
                   v-model="angleHint"
                   class="input"
                   style="width: 190px"
-                  placeholder="可选切入角度，如：Cursor专享"
+                  placeholder="可选角度：接入说明 / 使用说明"
                 />
                 <button
                   type="button"
                   class="btn btn-accent"
-                  :disabled="!selectedModel.readiness.ready || busyDraft"
+                  :disabled="!isModelReadyToGenerate || busyDraft"
                   @click="handleGenerateDraft"
                 >
                   <Sparkles :size="14" />
-                  生成新草稿
+                  {{ busyDraft ? '生成中...' : '生成新草稿' }}
                 </button>
               </div>
             </div>
 
-            <div v-if="currentDraft?.compliance_warnings.length" class="banner banner-warning">
-              <span>{{ currentDraft.compliance_warnings.join('；') }}</span>
-            </div>
-
-            <div class="three-col">
-              <div>
-                <label class="field-label">版本标签</label>
-                <input v-model="draftForm.version_label" class="input" placeholder="v1" />
-              </div>
-              <div>
-                <label class="field-label">闲鱼展示标价</label>
-                <input v-model="draftForm.price_display" class="input" placeholder="9.9" />
-              </div>
-              <div>
-                <label class="field-label">状态</label>
-                <select v-model="draftForm.status" class="select">
-                  <option value="draft">草稿中</option>
-                  <option value="published">已发布</option>
-                  <option value="archived">已归档</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label class="field-label">商品标题（建议 30 字以内，可手动修改）</label>
-              <input v-model="draftForm.title" class="input" placeholder="生成或手写闲鱼标题" />
-            </div>
-
-            <div class="two-col">
-              <div>
-                <label class="field-label">详情正文（复制后在闲鱼 App 手动发布）</label>
-                <textarea v-model="draftForm.body" rows="8" class="textarea" />
-              </div>
-              <div class="stack-sm">
-                <div>
-                  <label class="field-label">核心卖点（每行一条）</label>
-                  <textarea v-model="draftForm.selling_points_text" rows="4" class="textarea" />
+            <div v-if="draftJob" class="panel-subtle panel-body stack-sm">
+              <div class="row-wrap" style="justify-content: space-between">
+                <div class="row-wrap">
+                  <strong style="font-size: 12.5px">草稿生成任务</strong>
+                  <span class="mono">{{ draftJob.id.slice(0, 12) }}</span>
                 </div>
-                <div>
-                  <label class="field-label">主图排版建议</label>
-                  <textarea v-model="draftForm.cover_layout_notes" rows="3" class="textarea" />
-                </div>
+                <span class="badge" :class="jobStatusMeta(draftJob.status).cls">
+                  {{ jobStatusMeta(draftJob.status).label }}
+                </span>
+              </div>
+              <div
+                v-if="draftJob.status === 'failed' && draftJob.error"
+                style="color: var(--status-danger); font-size: 12.5px"
+              >
+                {{ draftJob.error.message }}
               </div>
             </div>
 
-            <div class="row-wrap" style="justify-content: space-between">
-              <div class="row-wrap">
+            <div v-if="!currentDraftDetail" class="empty-state">
+              <h3>当前模型暂无草稿</h3>
+              <p>补齐上方交付方案后，点击右上角「生成新草稿」即可创建首个可编辑修订版本。</p>
+            </div>
+
+            <template v-else>
+              <!-- Revision History Bar -->
+              <div class="panel-subtle panel-body stack-sm">
+                <div class="row-wrap" style="justify-content: space-between">
+                  <div class="row-wrap">
+                    <History :size="14" />
+                    <strong style="font-size: 12.5px">
+                      修订历史（共 {{ currentDraftDetail.revisions.length }} 版，已上架链接保持原绑定修订）
+                    </strong>
+                  </div>
+                  <div class="row-wrap">
+                    <span class="badge badge-neutral">
+                      展示标价：{{ activeDisplayedRevision?.price_display || '—' }}
+                    </span>
+                    <span class="badge badge-neutral">
+                      来源：{{ activeDisplayedRevision?.generator_source }}
+                    </span>
+                    <span v-if="activeDisplayedRevision?.evidence_run_id" class="badge badge-info">
+                      证据批次 #{{ activeDisplayedRevision.evidence_run_id }}
+                    </span>
+                  </div>
+                </div>
+
+                <div class="row-wrap">
+                  <button
+                    v-for="(rev, idx) in currentDraftDetail.revisions"
+                    :key="rev.revision_id"
+                    type="button"
+                    class="btn btn-sm"
+                    :class="{
+                      'btn-primary': rev.revision_id === activeDisplayedRevision?.revision_id,
+                    }"
+                    @click="selectRevision(rev.revision_id)"
+                  >
+                    Rev #{{ idx + 1 }} · {{ rev.revision_id.slice(0, 6) }}
+                    <span
+                      v-if="rev.revision_id === currentDraftDetail.latest_revision_id"
+                      class="badge badge-success"
+                    >
+                      最新
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="isViewingHistorical" class="banner banner-info">
+                <span>
+                  当前正在只读查看历史修订（<span class="mono">{{ viewingRevision?.revision_id.slice(0, 8) }}</span>），保存修订请切回最新版本。
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="selectRevision(currentDraftDetail.latest_revision_id)"
+                >
+                  切回最新修订
+                </button>
+              </div>
+
+              <div v-if="revisionConflict" class="banner banner-danger">
+                <span>该草稿已有更新的修订版本，请先重新加载最新版本后再编辑保存。</span>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="selectDraft(currentDraftDetail.draft_id)"
+                >
+                  <RefreshCw :size="13" />
+                  重新加载最新版本
+                </button>
+              </div>
+
+              <div
+                v-if="activeDisplayedRevision?.compliance_warnings.length"
+                class="banner banner-warning"
+              >
+                <span>{{ activeDisplayedRevision.compliance_warnings.join('；') }}</span>
+              </div>
+
+              <div>
+                <label class="field-label">商品标题（不超过 30 字建议，手动核对后发布）</label>
+                <input
+                  v-model="draftForm.title"
+                  class="input"
+                  :disabled="isViewingHistorical"
+                  placeholder="输入闲鱼商品标题"
+                />
+              </div>
+
+              <div class="two-col">
+                <div>
+                  <label class="field-label">详情正文（末尾交付事实区由已确认交付方案自动维护）</label>
+                  <textarea
+                    v-model="draftForm.description"
+                    rows="9"
+                    class="textarea"
+                    :disabled="isViewingHistorical"
+                  />
+                </div>
+                <div class="stack-sm">
+                  <div>
+                    <label class="field-label">核心卖点（每行一条）</label>
+                    <textarea
+                      v-model="draftForm.selling_points_text"
+                      rows="6"
+                      class="textarea"
+                      :disabled="isViewingHistorical"
+                    />
+                  </div>
+                  <div v-if="activeDisplayedRevision?.cover_layout_notes">
+                    <label class="field-label">主图排版建议</label>
+                    <div class="panel-subtle panel-body muted-text">
+                      {{ activeDisplayedRevision.cover_layout_notes }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="row-wrap" style="justify-content: space-between">
                 <button
                   type="button"
                   class="btn btn-primary"
-                  :disabled="!selectedModel.readiness.ready || !draftForm.title"
-                  @click="handleSaveDraft(false)"
+                  :disabled="
+                    isViewingHistorical ||
+                    busySaveRevision ||
+                    !draftForm.title.trim() ||
+                    !draftForm.description.trim()
+                  "
+                  @click="handleSaveRevision"
                 >
                   <Save :size="14" />
-                  保存修改
+                  {{ busySaveRevision ? '保存中...' : '保存为新修订' }}
                 </button>
-                <button
-                  type="button"
-                  class="btn"
-                  :disabled="!selectedModel.readiness.ready || !draftForm.title"
-                  @click="handleSaveDraft(true)"
-                >
-                  <Plus :size="14" />
-                  另存为新版本
-                </button>
+                <div class="row-wrap">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="!draftForm.title"
+                    @click="copyText(draftForm.title, '标题')"
+                  >
+                    <Copy :size="13" />
+                    复制标题
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="!draftForm.description"
+                    @click="copyText(`${draftForm.title}\n\n${draftForm.description}`, '标题与正文')"
+                  >
+                    <Copy :size="13" />
+                    复制完整文案
+                  </button>
+                </div>
               </div>
-              <div class="row-wrap">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="!draftForm.title"
-                  @click="copyText(draftForm.title, '标题')"
-                >
-                  <Copy :size="13" />
-                  复制标题
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="!draftForm.body"
-                  @click="copyText(`${draftForm.title}\n\n${draftForm.body}`, '标题与正文')"
-                >
-                  <Copy :size="13" />
-                  复制完整文案
-                </button>
-              </div>
-            </div>
+            </template>
           </div>
         </section>
       </div>
@@ -577,77 +919,98 @@ async function handleSaveMetric() {
       <section class="panel">
         <div class="panel-header">
           <div>
-            <h2 class="panel-title">上架链接绑定与前 7 天测款对比</h2>
+            <h2 class="panel-title">上架链接登记与前 7 天测款对比</h2>
             <span class="muted-text">
-              有效咨询按同一商品下的去重买家数统计；留空表示「未记录」，与明确录入的 <code>0</code> 分开显示。
+              登记时固定草稿修订与当地时区；有效咨询按日求和，浏览与想要取 7 天窗口内最近一次已填值；留空表示「未记录」，与 <code>0</code> 严格分开。
             </span>
           </div>
         </div>
 
         <div class="panel-body stack-md">
           <div class="two-col">
-            <form class="panel-subtle panel-body stack-sm" @submit.prevent="handleBindListing">
+            <form class="panel-subtle panel-body stack-sm" @submit.prevent="handleBindPublication">
               <strong style="font-size: 13px">
                 <Link2 :size="14" style="vertical-align: -2px; margin-right: 4px" />
-                1. 关联手动上架的闲鱼链接到具体草稿
+                1. 登记手动上架的闲鱼链接与草稿修订
               </strong>
               <div class="two-col">
                 <div>
-                  <label class="field-label">对应草稿版本</label>
-                  <select v-model="bindForm.draft_id" class="select">
-                    <option :value="0" disabled>请选择草稿</option>
-                    <option v-for="d in drafts" :key="d.id" :value="d.id">
-                      {{ d.model_name }} · {{ d.version_label }} ({{ d.title.slice(0, 14) }})
+                  <label class="field-label">绑定草稿修订版本</label>
+                  <select v-model="bindForm.draft_revision_id" class="select">
+                    <option value="" disabled>请选择草稿修订</option>
+                    <option
+                      v-for="opt in draftRevisionOptions"
+                      :key="opt.revision_id"
+                      :value="opt.revision_id"
+                    >
+                      {{ opt.label }}
                     </option>
                   </select>
                 </div>
                 <div>
-                  <label class="field-label">上架日期</label>
-                  <input v-model="bindForm.published_at" type="date" class="input" required />
+                  <label class="field-label">上架时间（本地时间，提交转为 RFC 3339）</label>
+                  <input
+                    v-model="bindForm.published_at_local"
+                    type="datetime-local"
+                    class="input"
+                    required
+                  />
                 </div>
               </div>
               <div>
-                <label class="field-label">闲鱼商品链接</label>
+                <label class="field-label">闲鱼商品详情链接（支持 goofish.com / 2.taobao.com）</label>
                 <input
-                  v-model="bindForm.xianyu_url"
+                  v-model="bindForm.listing_url"
                   class="input"
                   required
                   placeholder="https://www.goofish.com/item?id=..."
                 />
               </div>
-              <button type="submit" class="btn btn-primary btn-sm">绑定上架链接</button>
+              <button
+                type="submit"
+                class="btn btn-primary btn-sm"
+                :disabled="!bindForm.draft_revision_id"
+              >
+                登记上架链接
+              </button>
             </form>
 
-            <form class="panel-subtle panel-body stack-sm" @submit.prevent="handleSaveMetric">
-              <strong style="font-size: 13px">2. 录入每日浏览、想要与有效咨询</strong>
+            <form class="panel-subtle panel-body stack-sm" @submit.prevent="handleSaveDailyResult">
+              <strong style="font-size: 13px">2. 录入每日浏览、想要与新增有效咨询</strong>
               <div class="two-col">
                 <div>
-                  <label class="field-label">选择已上架链接</label>
-                  <select v-model="metricForm.listing_id" class="select">
-                    <option :value="0" disabled>请选择链接</option>
-                    <option v-for="row in comparisons" :key="row.listing.id" :value="row.listing.id">
-                      {{ row.listing.model_name }} · {{ row.listing.draft_version_snapshot }}
+                  <label class="field-label">选择已登记链接</label>
+                  <select v-model="metricForm.publication_id" class="select">
+                    <option value="" disabled>请选择上架记录</option>
+                    <option v-for="pub in publications" :key="pub.id" :value="pub.id">
+                      {{ pub.model_name }} · {{ pub.draft_version_snapshot }} ({{ pub.published_date }})
                     </option>
                   </select>
                 </div>
                 <div>
-                  <label class="field-label">记录日期</label>
+                  <label class="field-label">记录自然日（按上架时区）</label>
                   <input v-model="metricForm.record_date" type="date" class="input" required />
                 </div>
               </div>
+              <div v-if="selectedMetricPublication" class="muted-text">
+                上架日期：{{ selectedMetricPublication.published_date }}
+                <span v-if="selectedMetricPublication.timezone">
+                  （时区：{{ selectedMetricPublication.timezone }}）
+                </span>
+              </div>
               <div class="three-col">
                 <div>
-                  <label class="field-label">浏览量（留空=未记）</label>
+                  <label class="field-label">累计浏览（留空=未记）</label>
                   <input v-model="metricForm.views" type="number" min="0" class="input" placeholder="未记录" />
                 </div>
                 <div>
-                  <label class="field-label">想要人数（留空=未记）</label>
+                  <label class="field-label">累计想要（留空=未记）</label>
                   <input v-model="metricForm.wants" type="number" min="0" class="input" placeholder="未记录" />
                 </div>
                 <div>
-                  <label class="field-label">有效咨询（去重买家）</label>
+                  <label class="field-label">当日首次有效咨询买家</label>
                   <input
-                    v-model="metricForm.valid_inquiries"
+                    v-model="metricForm.new_qualified_buyers"
                     type="number"
                     min="0"
                     class="input"
@@ -655,68 +1018,166 @@ async function handleSaveMetric() {
                   />
                 </div>
               </div>
-              <button type="submit" class="btn btn-primary btn-sm">保存当日数据</button>
+              <button
+                type="submit"
+                class="btn btn-primary btn-sm"
+                :disabled="!metricForm.publication_id"
+              >
+                保存当日数据
+              </button>
             </form>
+          </div>
+
+          <div class="row-wrap" style="justify-content: space-between">
+            <strong style="font-size: 13px">
+              已登记商品前 7 天对比（已勾选 {{ selectedCompareIds.length }} / {{ publications.length }} 条）
+            </strong>
+            <div class="row-wrap">
+              <button type="button" class="btn btn-sm" @click="selectAllCompare">全选对比</button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="!selectedModel"
+                @click="selectModelCompareOnly"
+              >
+                仅看当前模型
+              </button>
+            </div>
           </div>
 
           <div class="table-wrap panel">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>模型与关联草稿</th>
-                  <th>闲鱼链接与上架日</th>
-                  <th class="num-col">7 天窗口进度</th>
+                  <th>对比</th>
+                  <th>模型与绑定草稿修订</th>
+                  <th>闲鱼链接与 7 天窗口</th>
+                  <th class="num-col">窗口进度</th>
                   <th class="num-col">前 7 天有效咨询</th>
-                  <th class="num-col">前 7 天想要</th>
-                  <th class="num-col">前 7 天浏览</th>
-                  <th>每日记录明细</th>
+                  <th class="num-col">最近累计想要</th>
+                  <th class="num-col">最近累计浏览</th>
+                  <th>日明细</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="row in comparisons" :key="row.listing.id">
-                  <td>
-                    <div class="row-wrap">
-                      <strong>{{ row.listing.model_name }}</strong>
-                      <span class="badge badge-neutral">{{ row.listing.draft_version_snapshot }}</span>
-                    </div>
-                    <div class="muted-text">{{ row.listing.draft_title_snapshot }}</div>
-                  </td>
-                  <td>
-                    <a :href="row.listing.xianyu_url" target="_blank" rel="noopener noreferrer">
-                      打开闲鱼链接 <ExternalLink :size="12" />
-                    </a>
-                    <div class="muted-text">上架：{{ row.listing.published_at }}</div>
-                  </td>
-                  <td class="num-col">
-                    <span>第 {{ row.elapsed_days_7d }}/7 天</span>
-                    <div class="muted-text">已记 {{ row.recorded_days_7d }} 天</div>
-                  </td>
-                  <td class="num-col">
-                    <MetricValue :value="row.valid_inquiries_7d" missing-label="未记录" />
-                  </td>
-                  <td class="num-col">
-                    <MetricValue :value="row.wants_7d" missing-label="未记录" />
-                  </td>
-                  <td class="num-col">
-                    <MetricValue :value="row.views_7d" missing-label="未记录" />
-                  </td>
-                  <td>
-                    <div class="row-wrap">
-                      <span
-                        v-for="m in row.daily_metrics"
-                        :key="m.id"
-                        class="badge badge-neutral tabular"
+                <template v-for="{ publication: pub, selected, metrics } in comparisonRows" :key="pub.id">
+                  <tr>
+                    <td>
+                      <input
+                        type="checkbox"
+                        :checked="selected"
+                        :aria-label="`对比 ${pub.model_name} ${pub.draft_version_snapshot}`"
+                        @change="toggleCompareSelection(pub.id)"
+                      />
+                    </td>
+                    <td>
+                      <div class="row-wrap">
+                        <strong>{{ pub.model_name }}</strong>
+                        <span class="badge badge-neutral">{{ pub.draft_version_snapshot }}</span>
+                        <span v-if="pub.draft_revision_id" class="mono muted-text">
+                          {{ pub.draft_revision_id.slice(0, 8) }}
+                        </span>
+                        <span v-if="pub.legacy_snapshot_limited" class="badge badge-warning">
+                          旧快照
+                        </span>
+                      </div>
+                      <div class="muted-text">{{ pub.draft_title_snapshot }}</div>
+                    </td>
+                    <td>
+                      <a :href="pub.listing_url" target="_blank" rel="noopener noreferrer">
+                        打开闲鱼链接 <ExternalLink :size="12" />
+                      </a>
+                      <div v-if="pub.item_id" class="mono muted-text">ID: {{ pub.item_id }}</div>
+                      <div class="muted-text">
+                        窗口：{{
+                          metrics
+                            ? `${metrics.window_start_date} ~ ${metrics.window_end_date}`
+                            : `上架：${pub.published_date}`
+                        }}
+                        <span v-if="pub.timezone">· {{ pub.timezone }}</span>
+                      </div>
+                    </td>
+                    <td class="num-col">
+                      <template v-if="metrics">
+                        <span>第 {{ metrics.days_elapsed }}/7 天</span>
+                        <div class="muted-text">有效咨询已记 {{ metrics.inquiry_days_observed }} 天</div>
+                      </template>
+                      <span v-else class="muted-text">未纳入对比</span>
+                    </td>
+                    <td class="num-col">
+                      <MetricValue
+                        v-if="metrics"
+                        :value="metrics.qualified_inquiries"
+                        missing-label="未记录"
+                      />
+                      <span v-else class="muted-text">—</span>
+                    </td>
+                    <td class="num-col">
+                      <MetricValue v-if="metrics" :value="metrics.latest_wants" missing-label="未记录" />
+                      <span v-else class="muted-text">—</span>
+                    </td>
+                    <td class="num-col">
+                      <MetricValue v-if="metrics" :value="metrics.latest_views" missing-label="未记录" />
+                      <span v-else class="muted-text">—</span>
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        @click="toggleDailyBreakdown(pub.id)"
                       >
-                        D{{ m.day_index }}: 咨询
-                        {{ m.valid_inquiries === null ? '未记' : m.valid_inquiries }}
-                      </span>
-                      <span v-if="!row.daily_metrics.length" class="muted-text">尚未录入</span>
-                    </div>
-                  </td>
-                </tr>
-                <tr v-if="!comparisons.length">
-                  <td colspan="7" class="muted-text" style="text-align: center; padding: 20px">
-                    暂无关联的线上链接，请先在上方绑定草稿与闲鱼商品链接。
+                        <ChevronDown v-if="expandedPubId === pub.id" :size="14" />
+                        <ChevronRight v-else :size="14" />
+                        日明细
+                      </button>
+                    </td>
+                  </tr>
+
+                  <tr v-if="expandedPubId === pub.id">
+                    <td colspan="8" style="background: var(--surface); padding: 12px 16px">
+                      <div v-if="loadingDailyPubId === pub.id" class="muted-text">加载每日记录中...</div>
+                      <div v-else class="stack-sm">
+                        <div class="row-wrap" style="justify-content: space-between">
+                          <strong style="font-size: 12px">
+                            {{ pub.model_name }}（{{ pub.draft_version_snapshot }}）每日测款记录
+                            <span v-if="pub.published_at" class="mono muted-text">
+                              · 上架于 {{ formatUtcDisplay(pub.published_at) }}
+                            </span>
+                          </strong>
+                        </div>
+                        <div
+                          v-if="!dailyResultsByPubId[pub.id]?.items.length"
+                          class="muted-text"
+                        >
+                          暂无每日测款记录，可在上方表单按自然日录入。
+                        </div>
+                        <div
+                          v-for="item in dailyResultsByPubId[pub.id]?.items || []"
+                          :key="item.date"
+                          class="row-wrap"
+                          style="gap: 14px; font-size: 12.5px"
+                        >
+                          <span class="mono">{{ item.date }}</span>
+                          <span>浏览：<MetricValue :value="item.views" missing-label="未记" /></span>
+                          <span>想要：<MetricValue :value="item.wants" missing-label="未记" /></span>
+                          <span>
+                            有效咨询：<MetricValue :value="item.new_qualified_buyers" missing-label="未记" />
+                          </span>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            @click="prefillDailyEntry(pub.id, item)"
+                          >
+                            回填编辑
+                          </button>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                </template>
+                <tr v-if="!publications.length">
+                  <td colspan="8" class="muted-text" style="text-align: center; padding: 20px">
+                    暂无已登记的线上闲鱼商品链接，请先在上方绑定草稿修订与闲鱼详情链接。
                   </td>
                 </tr>
               </tbody>

@@ -3,6 +3,7 @@ import type {
   CaptureRunV1,
   Dataset,
   IntegrationStatus,
+  ModelOfferV1,
   ModelV1,
   ObservationV1,
   OpportunityReasonCodeV1,
@@ -23,11 +24,40 @@ const FILLER_TOKENS = new Set([
 export function formatApiError(err: unknown, fallback: string): string {
   if (err instanceof ApiError && err.fields && Object.keys(err.fields).length) {
     const detail = Object.entries(err.fields)
-      .map(([k, v]) => `${k}: ${String(v)}`)
+      .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join('；') : String(v)}`)
       .join('；');
     return `${err.message}（${detail}）`;
   }
   return err instanceof Error ? err.message : fallback;
+}
+
+export function toLocalDateTimeInput(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function toLocalDateInput(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+export function getMissingOfferLabels(offer: ModelOfferV1 | null): string[] {
+  if (!offer) {
+    return ['支持功能', '售价', '计费单位', '交付方式', '使用限制', '售后约定', '发布与转售条件确认'];
+  }
+  const missing: string[] = [];
+  if (!offer.capabilities.length || offer.capabilities.some((c) => !c.trim())) {
+    missing.push('支持功能');
+  }
+  if (offer.price_fen === null || offer.price_fen === undefined) {
+    missing.push('售价');
+  }
+  if (!offer.billing_unit.trim()) missing.push('计费单位');
+  if (!offer.delivery_method.trim()) missing.push('交付方式');
+  if (!offer.usage_limits.trim()) missing.push('使用限制');
+  if (!offer.after_sales.trim()) missing.push('售后约定');
+  if (!offer.publication_requirements_confirmed) missing.push('发布与转售条件确认');
+  return missing;
 }
 
 export function formatUtcDisplay(iso: string | null | undefined): string {

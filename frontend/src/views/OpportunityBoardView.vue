@@ -28,6 +28,7 @@ import type {
   CaptureSourceV1,
   Dataset,
   ModelCreateV1,
+  ModelOfferV1,
   ModelV1,
   OpportunityBoardV1,
   OpportunityEntryV1,
@@ -229,6 +230,27 @@ async function handleTriggerSelectedCapture() {
   }
 }
 
+const DEMO_SEED_OFFERS: Record<string, ModelOfferV1> = {
+  'Claude Code': {
+    capabilities: ['支持 Claude Code', '支持 Cursor 与 Cline 接入', '兼容 Anthropic 与 OpenAI 协议'],
+    price_fen: 990,
+    billing_unit: '按百万 Token 计费',
+    delivery_method: '拍下后 10 分钟内发专属 API Key 与接入说明',
+    usage_limits: '单 Key 默认并发 5 QPS，禁止高频压测',
+    after_sales: '首日包调通，未消耗额度 7 天内可按比例退还',
+    publication_requirements_confirmed: true,
+  },
+  'Gemini 2.5 Pro': {
+    capabilities: ['支持长上下文多模态理解', '支持 Cherry Studio 与 NextChat 接入'],
+    price_fen: 1200,
+    billing_unit: '按百万 Token 计费',
+    delivery_method: '发独立 API Key 与国内直连中转地址',
+    usage_limits: '单次请求上限 128K Token，禁止脚本刷量',
+    after_sales: '提供客户端配置指导，7 天异常包换节点',
+    publication_requirements_confirmed: true,
+  },
+};
+
 async function handleInitDemoWorkspace() {
   actionBusy.value = true;
   try {
@@ -240,6 +262,13 @@ async function handleInitDemoWorkspace() {
           continue;
         }
         throw err;
+      }
+    }
+    const { items: currentModels } = await api.getModelsV1();
+    for (const model of currentModels) {
+      const demoOffer = DEMO_SEED_OFFERS[model.name];
+      if (demoOffer && !model.offer_complete) {
+        await api.saveModelOfferV1(model.id, demoOffer);
       }
     }
     await runCaptureAndRefresh('offline-day1');

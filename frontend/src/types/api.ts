@@ -121,6 +121,113 @@ export interface CaptureScheduleUpdateV1 {
   local_time: string;
 }
 
+export interface ModelOfferV1 {
+  capabilities: string[];
+  price_fen: number | null;
+  billing_unit: string;
+  delivery_method: string;
+  usage_limits: string;
+  after_sales: string;
+  publication_requirements_confirmed: boolean;
+}
+
+export interface ModelOfferResponseV1 {
+  offer: ModelOfferV1 | null;
+  offer_revision_id: string | null;
+  offer_complete: boolean;
+  created_at?: string;
+}
+
+export interface DraftGenerateV1 {
+  offer_revision_id: string;
+  evidence_run_id?: string | null;
+  angle?: string;
+}
+
+export interface DraftRevisionV1 {
+  draft_id: string;
+  revision_id: string;
+  offer_revision_id: string | null;
+  evidence_run_id: string | null;
+  title: string;
+  description: string;
+  price_display: string;
+  selling_points: string[];
+  version_label: string;
+  cover_layout_notes: string;
+  generator_source: string;
+  compliance_warnings: string[];
+  created_at: string;
+}
+
+export interface DraftSummaryV1 extends DraftRevisionV1 {
+  latest_revision_id: string;
+  initial_revision_id: string;
+}
+
+export interface DraftDetailV1 extends DraftSummaryV1 {
+  revisions: DraftRevisionV1[];
+}
+
+export interface DraftRevisionCreateV1 {
+  base_revision_id: string;
+  title: string;
+  description: string;
+  selling_points: string[];
+}
+
+export interface PublicationCreateV1 {
+  draft_revision_id: string;
+  listing_url: string;
+  published_at: string;
+}
+
+export interface PublicationV1 {
+  id: string;
+  draft_id: string;
+  draft_revision_id: string | null;
+  model_id: string;
+  model_name: string;
+  item_id: string | null;
+  listing_url: string;
+  draft_title_snapshot: string;
+  draft_version_snapshot: string;
+  published_at: string | null;
+  published_date: string;
+  timezone: string | null;
+  legacy_snapshot_limited: boolean;
+  status: string;
+}
+
+export interface DailyResultUpsertV1 {
+  views: number | null;
+  wants: number | null;
+  new_qualified_buyers: number | null;
+}
+
+export interface DailyResultV1 extends DailyResultUpsertV1 {
+  publication_id: string;
+  date: string;
+}
+
+export interface DailyResultsV1 {
+  publication_id: string;
+  published_date: string;
+  timezone: string | null;
+  items: DailyResultV1[];
+}
+
+export interface TrafficComparisonV1 {
+  publication_id: string;
+  window_start_date: string;
+  window_end_date: string;
+  qualified_inquiries: number | null;
+  inquiry_days_observed: number;
+  days_elapsed: number;
+  latest_views: number | null;
+  latest_wants: number | null;
+}
+
 export interface ObservationV1 {
   id: string;
   run_id: string;

@@ -21,7 +21,7 @@ Windows 本地运行的闲鱼 AI 模型选品与测款工作台（v1）。
 ./start-windows.ps1
 ```
 
-启动后在浏览器打开 `http://127.0.0.1:8000`；如果是空白库，可在首页点击 **一键加载离线演示数据** 体验完整流程，或在「模型与采集设置」导入 `backend/fixtures/sample_import.csv`。
+启动后在浏览器打开 `http://127.0.0.1:8000`；如果是空白库，可在首页点击 **一键初始化演示模型并采集 Day 1** 体验完整流程，或在「模型与采集设置」导入 `backend/fixtures/sample_import.csv`。后端接口契约见 [docs/backend-api.md](docs/backend-api.md)。
 
 ## 验证命令
 

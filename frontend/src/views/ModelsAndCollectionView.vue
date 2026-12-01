@@ -23,9 +23,11 @@ import {
   fenToYuan,
   formatApiError,
   formatUtcDisplay,
+  getMissingOfferLabels,
   integrationLabel,
   jobStatusMeta,
   runStatusMeta,
+  toLocalDateTimeInput,
 } from '@/utils/format';
 import type {
   CaptureRunV1,
@@ -36,10 +38,10 @@ import type {
   IntegrationStatus,
   ModelCategoryV1,
   ModelCreateV1,
+  ModelOfferResponseV1,
+  ModelOfferV1,
   ModelPatchV1,
-  ModelPayload,
   ModelV1,
-  MonitoredModel,
   ObservationV1,
   V1Job,
 } from '@/types/api';
@@ -76,9 +78,10 @@ function setTab(tab: TabKey) {
 
 // --- Models State ---
 const models = ref<ModelV1[]>([]);
-const legacyModelsById = ref<Record<string, MonitoredModel>>({});
 const editingModelId = ref<string | null>(null);
 const offerSectionOpen = ref(false);
+const offerLoading = ref(false);
+const currentOfferMeta = ref<ModelOfferResponseV1 | null>(null);
 const modelForm = reactive({
   name: '',
   category: 'llm' as ModelCategoryV1 | 'other',
@@ -86,20 +89,35 @@ const modelForm = reactive({
   keywordsText: '',
   monitoring_enabled: false,
   integration_status: 'not_connected' as IntegrationStatus,
-  supported_features: '',
+  capabilitiesText: '',
+  priceYuanText: '',
   billing_unit: '',
-  price_tiers: '',
-  usage_limits: '',
   delivery_method: '',
-  after_sales_policy: '',
-  category_permission_confirmed: false,
-  resale_eligibility_confirmed: false,
-  notes: '',
+  usage_limits: '',
+  after_sales: '',
+  publication_requirements_confirmed: false,
 });
 
-const editingLegacyModel = computed(() =>
-  editingModelId.value ? legacyModelsById.value[editingModelId.value] ?? null : null
+const editingModel = computed(
+  () => (editingModelId.value ? models.value.find((m) => m.id === editingModelId.value) ?? null : null)
 );
+
+const currentOfferDraft = computed<ModelOfferV1>(() => ({
+  capabilities: splitCommaTerms(modelForm.capabilitiesText),
+  price_fen: (() => {
+    const trimmed = String(modelForm.priceYuanText ?? '').trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed * 100) : null;
+  })(),
+  billing_unit: modelForm.billing_unit.trim(),
+  delivery_method: modelForm.delivery_method.trim(),
+  usage_limits: modelForm.usage_limits.trim(),
+  after_sales: modelForm.after_sales.trim(),
+  publication_requirements_confirmed: modelForm.publication_requirements_confirmed,
+}));
+
+const missingOfferLabels = computed(() => getMissingOfferLabels(currentOfferDraft.value));
 
 // --- Pinned Model Evidence State ---
 const evidenceDataset = ref<Dataset>('market');
@@ -131,25 +149,24 @@ function splitCommaTerms(raw: string): string[] {
 function resetModelForm() {
   editingModelId.value = null;
   offerSectionOpen.value = false;
+  offerLoading.value = false;
+  currentOfferMeta.value = null;
   modelForm.name = '';
   modelForm.category = 'llm';
   modelForm.aliasesText = '';
   modelForm.keywordsText = '';
   modelForm.monitoring_enabled = false;
   modelForm.integration_status = 'not_connected';
-  modelForm.supported_features = '';
+  modelForm.capabilitiesText = '';
+  modelForm.priceYuanText = '';
   modelForm.billing_unit = '';
-  modelForm.price_tiers = '';
-  modelForm.usage_limits = '';
   modelForm.delivery_method = '';
-  modelForm.after_sales_policy = '';
-  modelForm.category_permission_confirmed = false;
-  modelForm.resale_eligibility_confirmed = false;
-  modelForm.notes = '';
+  modelForm.usage_limits = '';
+  modelForm.after_sales = '';
+  modelForm.publication_requirements_confirmed = false;
 }
 
-function editModel(m: ModelV1) {
-  const legacy = legacyModelsById.value[m.id];
+async function editModel(m: ModelV1) {
   editingModelId.value = m.id;
   modelForm.name = m.name;
   modelForm.category = m.category;
@@ -157,27 +174,39 @@ function editModel(m: ModelV1) {
   modelForm.keywordsText = m.keywords.join(', ');
   modelForm.monitoring_enabled = m.monitoring_enabled;
   modelForm.integration_status = m.integration_status;
-  modelForm.supported_features = legacy?.supported_features ?? '';
-  modelForm.billing_unit = legacy?.billing_unit ?? '';
-  modelForm.price_tiers = legacy?.price_tiers ?? '';
-  modelForm.usage_limits = legacy?.usage_limits ?? '';
-  modelForm.delivery_method = legacy?.delivery_method ?? '';
-  modelForm.after_sales_policy = legacy?.after_sales_policy ?? '';
-  modelForm.category_permission_confirmed = legacy?.category_permission_confirmed ?? false;
-  modelForm.resale_eligibility_confirmed = legacy?.resale_eligibility_confirmed ?? false;
-  modelForm.notes = legacy?.notes ?? '';
-  offerSectionOpen.value = Boolean(
-    modelForm.supported_features ||
-      modelForm.billing_unit ||
-      modelForm.price_tiers ||
-      modelForm.usage_limits ||
-      modelForm.delivery_method ||
-      modelForm.after_sales_policy ||
-      modelForm.category_permission_confirmed ||
-      modelForm.resale_eligibility_confirmed ||
-      modelForm.notes
-  );
+  modelForm.capabilitiesText = '';
+  modelForm.priceYuanText = '';
+  modelForm.billing_unit = '';
+  modelForm.delivery_method = '';
+  modelForm.usage_limits = '';
+  modelForm.after_sales = '';
+  modelForm.publication_requirements_confirmed = false;
+  currentOfferMeta.value = null;
+  offerSectionOpen.value = m.integration_status === 'connected';
+  offerLoading.value = true;
+
   void selectEvidenceModel(m.id);
+
+  try {
+    const res = await api.getModelOfferV1(m.id);
+    if (editingModelId.value !== m.id) return;
+    currentOfferMeta.value = res;
+    if (res.offer) {
+      modelForm.capabilitiesText = res.offer.capabilities.join(', ');
+      modelForm.priceYuanText =
+        res.offer.price_fen !== null ? (res.offer.price_fen / 100).toFixed(2).replace(/\.00$/, '') : '';
+      modelForm.billing_unit = res.offer.billing_unit;
+      modelForm.delivery_method = res.offer.delivery_method;
+      modelForm.usage_limits = res.offer.usage_limits;
+      modelForm.after_sales = res.offer.after_sales;
+      modelForm.publication_requirements_confirmed = res.offer.publication_requirements_confirmed;
+      offerSectionOpen.value = true;
+    }
+  } catch (err) {
+    push(formatApiError(err, '读取模型交付方案失败'), 'error');
+  } finally {
+    offerLoading.value = false;
+  }
 }
 
 async function refreshEvidenceRuns(preferAutoDataset = false) {
@@ -261,9 +290,8 @@ async function switchEvidenceDataset(dataset: Dataset) {
 }
 
 async function loadModelsDirectory() {
-  const [v1Res, legacyList] = await Promise.all([api.getModelsV1(), api.getModels()]);
+  const v1Res = await api.getModelsV1();
   models.value = v1Res.items;
-  legacyModelsById.value = Object.fromEntries(legacyList.map((item) => [String(item.id), item]));
   if (
     selectedEvidenceModelId.value &&
     !models.value.some((m) => m.id === selectedEvidenceModelId.value)
@@ -285,11 +313,41 @@ async function refreshModelsTab() {
   }
 }
 
+function parseOfferPriceFen(raw: string | number): number | null {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error('售价必须为非负数字（人民币元）');
+  }
+  return Math.round(parsed * 100);
+}
+
 async function saveModel() {
   const name = modelForm.name.trim();
   const aliases = splitCommaTerms(modelForm.aliasesText);
   const keywords = splitCommaTerms(modelForm.keywordsText);
   try {
+    const priceFen = parseOfferPriceFen(modelForm.priceYuanText);
+    const offerPayload: ModelOfferV1 = {
+      capabilities: splitCommaTerms(modelForm.capabilitiesText),
+      price_fen: priceFen,
+      billing_unit: modelForm.billing_unit.trim(),
+      delivery_method: modelForm.delivery_method.trim(),
+      usage_limits: modelForm.usage_limits.trim(),
+      after_sales: modelForm.after_sales.trim(),
+      publication_requirements_confirmed: modelForm.publication_requirements_confirmed,
+    };
+    const shouldSaveOffer =
+      Boolean(currentOfferMeta.value?.offer_revision_id) ||
+      offerPayload.capabilities.length > 0 ||
+      offerPayload.price_fen !== null ||
+      Boolean(offerPayload.billing_unit) ||
+      Boolean(offerPayload.delivery_method) ||
+      Boolean(offerPayload.usage_limits) ||
+      Boolean(offerPayload.after_sales) ||
+      offerPayload.publication_requirements_confirmed;
+
     const isEditing = Boolean(editingModelId.value);
     let saved: ModelV1;
     if (editingModelId.value) {
@@ -317,29 +375,15 @@ async function saveModel() {
       editingModelId.value = saved.id;
     }
 
-    const legacyCategory: ModelPayload['category'] =
-      saved.category === 'video_generation' ? 'video' : saved.category;
-    await api.updateModel(Number(saved.id), {
-      name: saved.name,
-      category: legacyCategory,
-      aliases: saved.aliases,
-      keywords: saved.keywords,
-      is_integrated: saved.integration_status === 'connected',
-      supported_features: modelForm.supported_features,
-      billing_unit: modelForm.billing_unit,
-      price_tiers: modelForm.price_tiers,
-      usage_limits: modelForm.usage_limits,
-      delivery_method: modelForm.delivery_method,
-      after_sales_policy: modelForm.after_sales_policy,
-      category_permission_confirmed: modelForm.category_permission_confirmed,
-      resale_eligibility_confirmed: modelForm.resale_eligibility_confirmed,
-      notes: modelForm.notes,
-    });
+    if (shouldSaveOffer) {
+      await api.saveModelOfferV1(saved.id, offerPayload);
+    }
 
-    push(isEditing ? '模型配置已更新' : '已新增监控模型', 'success');
+    push(isEditing ? '模型配置与交付方案已更新' : '已新增监控模型', 'success');
     resetModelForm();
     await loadModelsDirectory();
     await selectEvidenceModel(saved.id);
+    emit('status-changed');
   } catch (err) {
     push(formatApiError(err, '保存模型失败'), 'error');
   }
@@ -359,11 +403,6 @@ async function removeModel(m: ModelV1) {
 }
 
 // --- Collection & Import State ---
-function toLocalDateTimeInput(date = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
 const KNOWN_TIMEZONES = ['Asia/Shanghai', 'UTC', 'America/Chicago'];
 
 const captureSources = ref<CaptureSourceV1[]>([]);
@@ -627,9 +666,27 @@ async function toggleSampleHistory(obs: ObservationV1) {
   observationHistories.value[obs.item_id] = res.items;
 }
 
+function applyEditModelFromQuery() {
+  const editId = typeof route.query.editModelId === 'string' ? route.query.editModelId : '';
+  if (!editId) return;
+  const found = models.value.find((m) => m.id === editId);
+  if (found && editingModelId.value !== found.id) {
+    activeTab.value = 'models';
+    void editModel(found);
+  }
+}
+
+watch(
+  () => route.query.editModelId,
+  () => {
+    applyEditModelFromQuery();
+  }
+);
+
 onMounted(async () => {
   try {
     await loadModelsDirectory();
+    applyEditModelFromQuery();
     const marketRuns = await api.getCaptureRunsV1('market');
     if (!marketRuns.items.length) {
       const demoRuns = await api.getCaptureRunsV1('demo');
@@ -852,31 +909,47 @@ onMounted(async () => {
               <span class="row-wrap" style="gap: 6px">
                 <ChevronDown v-if="offerSectionOpen" :size="15" />
                 <ChevronRight v-else :size="15" />
-                <strong style="font-size: 13px">交付方案与合规确认（草稿前置条件）</strong>
+                <strong style="font-size: 13px">交付方案与发布条件确认（v1 草稿前置条件）</strong>
               </span>
-              <span v-if="editingLegacyModel" class="badge" :class="editingLegacyModel.readiness.ready ? 'badge-success' : 'badge-warning'">
-                {{ editingLegacyModel.readiness.ready ? '已就绪' : `待补 ${editingLegacyModel.readiness.missing_items.length} 项` }}
+              <span v-if="offerLoading" class="muted-text">读取中...</span>
+              <span
+                v-else-if="editingModel || offerSectionOpen"
+                class="badge"
+                :class="missingOfferLabels.length === 0 ? 'badge-success' : 'badge-warning'"
+              >
+                {{
+                  missingOfferLabels.length === 0
+                    ? `已就绪${currentOfferMeta?.offer_revision_id ? ` · ${currentOfferMeta.offer_revision_id.slice(0, 8)}` : ''}`
+                    : `待补 ${missingOfferLabels.length} 项`
+                }}
               </span>
-              <span v-else class="muted-text">{{ offerSectionOpen ? '收起' : '展开填写（可选）' }}</span>
+              <span v-else class="muted-text">展开填写（可选）</span>
             </button>
 
             <div v-show="offerSectionOpen" class="stack-sm">
               <div>
-                <label class="field-label">支持功能</label>
+                <label class="field-label">支持功能（逗号或换行分隔）</label>
                 <input
-                  v-model="modelForm.supported_features"
+                  v-model="modelForm.capabilitiesText"
                   class="input"
-                  placeholder="支持客户端、协议或分辨率范围"
+                  placeholder="例如：Claude Code 接入, Cursor 接入, OpenAI 兼容协议"
                 />
               </div>
               <div class="two-col">
                 <div>
-                  <label class="field-label">计费单位</label>
-                  <input v-model="modelForm.billing_unit" class="input" placeholder="如：按百万 Token / 按条数" />
+                  <label class="field-label">售价（人民币元，自动存为分）</label>
+                  <input
+                    v-model="modelForm.priceYuanText"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    class="input"
+                    placeholder="如：9.90"
+                  />
                 </div>
                 <div>
-                  <label class="field-label">售价档位</label>
-                  <input v-model="modelForm.price_tiers" class="input" placeholder="如：体验 ¥9.9；主力 ¥39" />
+                  <label class="field-label">计费单位</label>
+                  <input v-model="modelForm.billing_unit" class="input" placeholder="如：按百万 Token / 按条数" />
                 </div>
               </div>
               <div class="two-col">
@@ -890,21 +963,13 @@ onMounted(async () => {
                 </div>
               </div>
               <div>
-                <label class="field-label">售后规则</label>
-                <input v-model="modelForm.after_sales_policy" class="input" placeholder="如：首日包调通，未用额度可按比例退" />
+                <label class="field-label">售后约定</label>
+                <input v-model="modelForm.after_sales" class="input" placeholder="如：首日包调通，未用额度可按比例退" />
               </div>
               <label class="check-row">
-                <input v-model="modelForm.category_permission_confirmed" type="checkbox" />
-                <span>已核实闲鱼对应类目发布权限</span>
+                <input v-model="modelForm.publication_requirements_confirmed" type="checkbox" />
+                <span>已确认具备闲鱼对应类目发布与上游转售条件</span>
               </label>
-              <label class="check-row">
-                <input v-model="modelForm.resale_eligibility_confirmed" type="checkbox" />
-                <span>已核实上游接口/服务转售与销售资格</span>
-              </label>
-              <div>
-                <label class="field-label">备注</label>
-                <input v-model="modelForm.notes" class="input" placeholder="运营备注" />
-              </div>
             </div>
           </div>
 

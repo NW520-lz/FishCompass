@@ -8,12 +8,22 @@ import type {
   CollectionSettings,
   CollectionStatus,
   DailyMetric,
+  DailyResultUpsertV1,
+  DailyResultV1,
+  DailyResultsV1,
   Dataset,
+  DraftDetailV1,
+  DraftGenerateV1,
+  DraftRevisionCreateV1,
+  DraftRevisionV1,
+  DraftSummaryV1,
   EvidencePageV1,
   ImportResult,
   ListingComparisonRow,
   ListingDraft,
   ModelCreateV1,
+  ModelOfferResponseV1,
+  ModelOfferV1,
   ModelPatchV1,
   ModelPayload,
   ModelSamplesResponse,
@@ -24,7 +34,10 @@ import type {
   OpportunityBoardV1,
   ProductObservation,
   ProductSummary,
+  PublicationCreateV1,
+  PublicationV1,
   PublishedListing,
+  TrafficComparisonV1,
   V1Job,
 } from '@/types/api';
 
@@ -292,6 +305,112 @@ export const api = {
     return requestV1(
       `/opportunities/${encodeURIComponent(modelId)}/evidence${qs ? `?${qs}` : ''}`
     );
+  },
+
+  getModelOfferV1(modelId: string): Promise<ModelOfferResponseV1> {
+    return requestV1(`/models/${encodeURIComponent(modelId)}/offer`);
+  },
+
+  saveModelOfferV1(modelId: string, payload: ModelOfferV1): Promise<ModelOfferResponseV1> {
+    return requestV1(`/models/${encodeURIComponent(modelId)}/offer`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getModelDraftsV1(modelId: string): Promise<{ items: DraftSummaryV1[] }> {
+    return requestV1(`/models/${encodeURIComponent(modelId)}/drafts`);
+  },
+
+  generateDraftV1(
+    modelId: string,
+    payload: DraftGenerateV1,
+    idempotencyKey?: string
+  ): Promise<{ job_id: string }> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idempotencyKey && idempotencyKey.trim()) {
+      headers['Idempotency-Key'] = idempotencyKey.trim();
+    }
+    return requestV1(`/models/${encodeURIComponent(modelId)}/drafts`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getDraftDetailV1(draftId: string): Promise<DraftDetailV1> {
+    return requestV1(`/drafts/${encodeURIComponent(draftId)}`);
+  },
+
+  getDraftRevisionV1(draftId: string, revisionId: string): Promise<DraftRevisionV1> {
+    return requestV1(
+      `/drafts/${encodeURIComponent(draftId)}?revision_id=${encodeURIComponent(revisionId)}`
+    );
+  },
+
+  saveDraftRevisionV1(
+    draftId: string,
+    payload: DraftRevisionCreateV1,
+    idempotencyKey?: string
+  ): Promise<DraftRevisionV1> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idempotencyKey && idempotencyKey.trim()) {
+      headers['Idempotency-Key'] = idempotencyKey.trim();
+    }
+    return requestV1(`/drafts/${encodeURIComponent(draftId)}/revisions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getPublicationsV1(): Promise<{ items: PublicationV1[] }> {
+    return requestV1('/publications');
+  },
+
+  createPublicationV1(
+    payload: PublicationCreateV1,
+    idempotencyKey?: string
+  ): Promise<PublicationV1> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idempotencyKey && idempotencyKey.trim()) {
+      headers['Idempotency-Key'] = idempotencyKey.trim();
+    }
+    return requestV1('/publications', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getPublicationDailyResultsV1(publicationId: string): Promise<DailyResultsV1> {
+    return requestV1(`/publications/${encodeURIComponent(publicationId)}/daily-results`);
+  },
+
+  upsertPublicationDailyResultV1(
+    publicationId: string,
+    dateStr: string,
+    payload: DailyResultUpsertV1
+  ): Promise<DailyResultV1> {
+    return requestV1(
+      `/publications/${encodeURIComponent(publicationId)}/daily-results/${encodeURIComponent(dateStr)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  getTrafficComparisonV1(
+    publicationIds: string[]
+  ): Promise<{ items: TrafficComparisonV1[] }> {
+    const sp = new URLSearchParams();
+    for (const id of publicationIds) {
+      sp.append('publication_id', id);
+    }
+    return requestV1(`/traffic-comparison?${sp.toString()}`);
   },
 
   getProducts(params: {
