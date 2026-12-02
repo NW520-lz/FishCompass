@@ -12,6 +12,7 @@ import type {
   DailyResultV1,
   DailyResultsV1,
   Dataset,
+  DiscoveryAiBriefV1,
   DraftDetailV1,
   DraftGenerateV1,
   DraftRevisionCreateV1,
@@ -32,6 +33,7 @@ import type {
   ObservationV1,
   OpportunityBoard,
   OpportunityBoardV1,
+  OpportunityDiscoveryV1,
   PlaybookEvolveOutV1,
   PlaybookRuleType,
   PlaybookRuleV1,
@@ -40,6 +42,10 @@ import type {
   PublicationCreateV1,
   PublicationV1,
   PublishedListing,
+  RewriteSimilarRequestV1,
+  RewriteSimilarResponseV1,
+  SaveRewrittenDraftRequestV1,
+  SaveRewrittenDraftResponseV1,
   StrategyRecommendationV1,
   TrafficComparisonV1,
   V1Job,
@@ -227,6 +233,39 @@ export const api = {
 
   getOpportunitiesV1(dataset: Dataset = 'market'): Promise<OpportunityBoardV1> {
     return requestV1(`/opportunities?dataset=${encodeURIComponent(dataset)}`);
+  },
+
+  getOpportunityDiscoveryV1(days = 7): Promise<OpportunityDiscoveryV1> {
+    return requestV1(`/opportunity-discovery?days=${encodeURIComponent(String(days))}`);
+  },
+
+  generateDiscoveryAiBriefV1(
+    payload: { days?: number; use_ai?: boolean } = {}
+  ): Promise<DiscoveryAiBriefV1> {
+    return requestV1('/opportunity-discovery/ai-brief', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        days: payload.days ?? 7,
+        use_ai: payload.use_ai ?? true,
+      }),
+    });
+  },
+
+  rewriteSimilarViralV1(payload: RewriteSimilarRequestV1): Promise<RewriteSimilarResponseV1> {
+    return requestV1('/opportunity-discovery/rewrite-similar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  saveRewrittenDraftV1(payload: SaveRewrittenDraftRequestV1): Promise<SaveRewrittenDraftResponseV1> {
+    return requestV1('/opportunity-discovery/save-draft', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
   },
 
   getCaptureSourcesV1(): Promise<{ items: CaptureSourceV1[] }> {

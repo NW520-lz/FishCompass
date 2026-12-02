@@ -566,3 +566,202 @@ export interface ListingComparisonRow {
   latest_record_date: string | null;
   daily_metrics: DailyMetric[];
 }
+
+export type DiscoveryModelCategoryV1 =
+  | 'llm'
+  | 'video_generation'
+  | 'image_generation'
+  | 'coding_agent'
+  | 'other';
+
+export type DiscoveryModelStatusV1 = 'connected' | 'monitored' | 'unmonitored';
+export type DiscoveryRiskLevelV1 = 'low' | 'medium' | 'high';
+export type DiscoverySignalTagV1 = '24h飙升' | '新起量黑马' | '高热存量';
+
+export interface DiscoverySummaryV1 {
+  total_items: number;
+  total_sources: number;
+  items_with_growth: number;
+  detected_models_count: number;
+  unmonitored_opportunity_models: number;
+  business_models_count: number;
+}
+
+export interface DiscoveryTopItemV1 {
+  item_id: string;
+  title: string;
+  listing_url: string;
+  want_count: number | null;
+  want_delta_24h: number | null;
+  price_fen: number | null;
+}
+
+export interface DiscoveryRisingListingV1 {
+  item_id: string;
+  title: string;
+  listing_url: string;
+  price_fen: number | null;
+  want_count: number | null;
+  view_count: number | null;
+  want_delta_24h: number | null;
+  want_growth_rate: number | null;
+  is_new_rising: boolean;
+  signal_tag: DiscoverySignalTagV1 | string;
+  detected_models: string[];
+  business_model: string;
+  business_model_label: string;
+  scope: string;
+  first_seen_at: string;
+  observed_at: string;
+}
+
+export interface DiscoveryModelHeatV1 {
+  model_key: string;
+  model_name: string;
+  category: DiscoveryModelCategoryV1 | string;
+  status: DiscoveryModelStatusV1;
+  monitored_model_id: string | null;
+  item_count: number;
+  seller_count: number;
+  want_total: number;
+  avg_want_count: number | null;
+  want_delta_24h_total: number;
+  new_item_count: number;
+  price_p25_fen: number | null;
+  price_p50_fen: number | null;
+  price_p75_fen: number | null;
+  heat_score: number;
+  opportunity_score: number;
+  suggested_keywords: string[];
+  top_items: DiscoveryTopItemV1[];
+}
+
+export interface DiscoveryBusinessModelV1 {
+  key: string;
+  label: string;
+  description: string;
+  risk_level: DiscoveryRiskLevelV1;
+  risk_note: string;
+  item_count: number;
+  seller_count: number;
+  want_total: number;
+  avg_want_count: number | null;
+  want_delta_24h_total: number;
+  price_p50_fen: number | null;
+  price_range_fen: [number, number] | null;
+  share_ratio: number;
+  top_items: DiscoveryTopItemV1[];
+}
+
+export interface DiscoveryRecommendedModelV1 {
+  model_name: string;
+  category: DiscoveryModelCategoryV1 | string;
+  status: DiscoveryModelStatusV1;
+  monitored_model_id: string | null;
+  reason: string;
+  want_total: number;
+  seller_count: number;
+  want_delta_24h_total: number;
+  price_p50_fen: number | null;
+  suggested_aliases: string[];
+  suggested_keywords: string[];
+}
+
+export interface DiscoveryRecommendedServiceV1 {
+  business_model_key: string;
+  service_name: string;
+  fit_level: 'high' | 'medium' | string;
+  risk_level: DiscoveryRiskLevelV1;
+  reason: string;
+  suggested_entry: string;
+  price_p50_fen: number | null;
+  want_total: number;
+  item_count: number;
+  example_titles: string[];
+}
+
+export interface DiscoveryEmergingKeywordV1 {
+  keyword: string;
+  source: 'snowball' | 'catalog' | string;
+  item_hits: number;
+  want_weight: number;
+  category: 'model' | 'business_model' | string;
+}
+
+export interface OpportunityDiscoveryV1 {
+  window_days: number;
+  generated_at: string;
+  summary: DiscoverySummaryV1;
+  rising_listings: DiscoveryRisingListingV1[];
+  model_heat_board: DiscoveryModelHeatV1[];
+  business_models: DiscoveryBusinessModelV1[];
+  recommended_models_to_launch: DiscoveryRecommendedModelV1[];
+  recommended_services_to_expand: DiscoveryRecommendedServiceV1[];
+  emerging_keywords: DiscoveryEmergingKeywordV1[];
+}
+
+export interface DiscoveryAiBriefV1 {
+  generator_source: string;
+  headline: string;
+  model_launch_advice: string[];
+  service_expansion_advice: string[];
+  risk_reminders: string[];
+  next_explore_keywords: string[];
+}
+
+export type RewriteStyle = 'balanced' | 'hook_strong' | 'professional';
+
+export interface RewriteSimilarRequestV1 {
+  source_item_id?: string | null;
+  source_title: string;
+  source_description?: string;
+  source_price_fen?: number | null;
+  source_want_count?: number | null;
+  source_view_count?: number | null;
+  business_model_label?: string;
+  detected_models?: string[];
+  user_need: string;
+  style?: RewriteStyle;
+  target_model_id?: string | null;
+  use_ai?: boolean;
+}
+
+export interface RewriteBreakdownV1 {
+  hook_analysis: string;
+  keyword_layout: string;
+  conversion_structure: string;
+  risks_removed: string[];
+}
+
+export interface RewriteSimilarResponseV1 {
+  generator_source: string;
+  style: RewriteStyle;
+  target_model_id: string | null;
+  target_model_name: string | null;
+  offer_revision_id: string | null;
+  can_save_as_draft: boolean;
+  breakdown: RewriteBreakdownV1;
+  title: string;
+  alt_titles: string[];
+  body: string;
+  selling_points: string[];
+  cover_layout_notes: string;
+  adaptation_notes: string;
+  compliance_warnings: string[];
+}
+
+export interface SaveRewrittenDraftRequestV1 {
+  model_id: string;
+  title: string;
+  description: string;
+  selling_points: string[];
+  cover_layout_notes: string;
+  generator_source: string;
+}
+
+export interface SaveRewrittenDraftResponseV1 {
+  draft_id: string;
+  revision_id: string;
+  version_label: string;
+  model_id: string;
+}

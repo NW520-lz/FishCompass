@@ -67,6 +67,8 @@ FastAPI 运行于本机回环地址。前端使用同源代理，SQLite 保存�
 | `POST /models/{model_id}/strategy-recommendations` | 结合最新（或指定）同行市场证据、已确认交付方案、7 天测款反馈与 Playbook，输出高热搜索词、同行定位及 3~4 个闲鱼流量与写稿方向。 |
 | `GET/POST/DELETE /models/{model_id}/playbook` | 读取、新增或删除该模型（及全局）的 Agent 进化经验规则。 |
 | `POST /models/{model_id}/playbook/evolve` | 基于同行证据与历史 7 天测款表现提炼并去重沉淀新规则到 `agent_playbooks`，持续提升后续写稿效果。 |
+| `POST /opportunity-discovery/rewrite-similar` | 拆解任意爆款闲鱼文案的痛点钩子、关键词布局与转化结构，剔除风险词并按运营者需求生成同款合规文案与首图建议。 |
+| `POST /opportunity-discovery/save-draft` | 将改写后的同款文案保存到指定模型的不可变草稿箱（`listing_drafts` + `listing_draft_revisions`），交付方案齐全时自动绑定并锁定事实区。 |
 | `GET /drafts/{draft_id}` | 返回草稿及其版本列表。可用 `revision_id` 读取一次旧版本。 |
 | `POST /drafts/{draft_id}/revisions` | 提交 `base_revision_id`、`title`、`description`、`selling_points[]`。返回 `201` 和创建的完整版本。 |
 | `GET /publications` / `POST /publications` | 列出上架记录，或根据 `draft_revision_id`、`listing_url`、`published_at` 登记运营者实际已手动上架的商品。新增返回 `201`。 |
@@ -137,3 +139,15 @@ SQLite 由后端模块直接使用。HTTP 路由负责接收输入和返回结�
 榜单字段含 `item_id`、`title`、`listing_url`、`seller_id`、`price_fen`、`view_count`、`want_count`、`observed_at`、`price_observed_at`、`view_observed_at`、`want_observed_at`、`want_delta_24h`、`first_seen_at`、`scope`、`evidence_run_id`、`models`。价格、浏览量和想要数各显示最近一次成功识别的数值，并给出当时的观察时间。从未识别的字段保持 `null`，实际 `0` 照常保存。`want_delta_24h` 比较至少间隔一小时、跨度不超过 24 小时的观测。最近一条热度超过 24 小时、缺少基线或计数回退时，增量保持 `null`。
 
 浏览器快照保存在采集历史，按采样当时的模型目录冻结证据归属。草稿仍走 `POST /api/v1/models/{id}/drafts`，附上批次的 `evidence_run_id`。浏览器列表仅代表相应页面的样本，模型机会榜仍根据完整覆盖批次计算。
+
+## 闲鱼商机探索与热度雷达
+
+| 接口 | 请求与响应 |
+| --- | --- |
+| `GET /api/v1/opportunity-discovery?days=7` | 查询参数 `days`（1 至 30，默认 7）。聚合近 `days` 天内的非演示市场观测与浏览器扩展采样（自动排除工作台已登记的自有商品），返回 `window_days`、`generated_at`、`summary`、`rising_listings`、`model_heat_board`、`business_models`、`recommended_models_to_launch`、`recommended_services_to_expand` 和 `emerging_keywords`。 |
+| `POST /api/v1/opportunity-discovery/explore-plan` | 请求 `{ mode: "all" \| "models" \| "business_models", max_keywords: 1..20, exclude_recent_hours: 0..168 }`。组合未监控/高优先级 AI 模型词、合规 AI 商业模式词及近期高热滚雪球挖词，跳过 `exclude_recent_hours` 小时内已通过 `browser-search:<词>` 扫描的关键词（全部已扫时回退返回最久未扫的关键词并标注原因）。返回 `{ mode, keywords: [{ keyword, category, reason }], skipped_recent_count, total_pool_size }`。 |
+| `POST /api/v1/opportunity-discovery/ai-brief` | 请求 `{ days: 1..30, use_ai: true }`。结合热度雷达指标与待探索词，优先调用 `ai_settings` 的 OpenAI 兼容 JSON 模式生成商业研判；未配置密钥、关闭 AI 或调用异常时安全降级为确定性启发式研判（`generator_source: "heuristic_radar"`）。返回 `{ generator_source, headline, model_launch_advice, service_expansion_advice, risk_reminders, next_explore_keywords }`。 |
+
+**热度榜与模型识别。** 同时覆盖数据库 `monitored_models`（状态为 `connected` / `monitored`）及内置 28 个主流与新兴 AI 模型目录（`llm`、`video_generation`、`image_generation`、`coding_agent`，未入库标为 `unmonitored`），采用词边界与最长跨度优先匹配（如 `Claude Code` 不会重复误归为 `Claude`）。价格分位数 `price_p25_fen` / `price_p50_fen` / `price_p75_fen` 使用索引法计算，无已知标价保持 `null`。`want_delta_24h` 优先使用 `browser_market` 历史并保持单调性校验，`signal_tag` 区分 `24h飙升`、`新起量黑马` 与 `高热存量`。
+
+**AI 商业模式与合规边界。** 每条观测归入 6 类主商业模式之一：`model_api_quota`（模型额度/API/兑换码）、`custom_generation`（代跑/代生成/定制出片出图）、`course_tutorial`（卖课/教程/陪跑训练营）、`materials_prompts`（卖资料/提示词/工作流模板）、`deployment_workflow`（工具部署/环境配置/Agent 搭建）以及 `account_sharing`（成品账号/会员拼车，标为 `high` 风险预警）。`recommended_services_to_expand` 与 `explore-plan` 严格排除 `account_sharing`，滚雪球挖词自动过滤违禁、引流与高风险黑名单词。

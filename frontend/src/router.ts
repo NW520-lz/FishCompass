@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import OpportunityBoardView from '@/views/OpportunityBoardView.vue';
+import OpportunityDiscoveryView from '@/views/OpportunityDiscoveryView.vue';
 import ModelsAndCollectionView from '@/views/ModelsAndCollectionView.vue';
 import DraftsAndTestsView from '@/views/DraftsAndTestsView.vue';
 
@@ -10,6 +11,11 @@ export const router = createRouter({
       path: '/',
       name: 'opportunities',
       component: OpportunityBoardView,
+    },
+    {
+      path: '/discovery',
+      name: 'discovery',
+      component: OpportunityDiscoveryView,
     },
     {
       path: '/models',

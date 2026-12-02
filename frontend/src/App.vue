@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, RouterView, useRoute } from 'vue-router';
-import { Compass, SlidersHorizontal, FileEdit, AlertTriangle, CheckCircle2, Clock } from 'lucide-vue-next';
+import { Compass, Radar, SlidersHorizontal, FileEdit, AlertTriangle, CheckCircle2, Clock } from 'lucide-vue-next';
 import { api } from '@/api/client';
 import { useToast } from '@/composables/useToast';
 import { datasetLabel, formatUtcDisplay, runStatusMeta } from '@/utils/format';
@@ -60,6 +60,10 @@ onMounted(() => {
         <RouterLink to="/" class="nav-item" :class="{ active: route.path === '/' }">
           <Compass :size="16" />
           <span>机会榜</span>
+        </RouterLink>
+        <RouterLink to="/discovery" class="nav-item" :class="{ active: route.path === '/discovery' }">
+          <Radar :size="16" />
+          <span>商机雷达</span>
         </RouterLink>
         <RouterLink to="/models" class="nav-item" :class="{ active: route.path === '/models' }">
           <SlidersHorizontal :size="16" />
