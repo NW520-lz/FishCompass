@@ -4,6 +4,7 @@ import {
 } from './market.mjs';
 import { createWorkbenchClient, DEFAULT_API_BASE } from './workbench.mjs';
 import { enableKeywordFinder } from './keyword-popup.mjs';
+import { enableDiscoveryPopup } from './discovery-popup.mjs';
 
 const find = (id) => document.getElementById(id);
 const keywords = find('market-keywords');
@@ -89,6 +90,14 @@ enableKeywordFinder({
     const page = parseMarketPage(activePage?.url);
     return page?.kind === 'search' ? page.key : '';
   },
+  monitorKeywords: () => config.keywords,
+  addKeyword: addMonitorKeyword,
+});
+
+enableDiscoveryPopup({
+  client,
+  permissions,
+  callWorker,
   monitorKeywords: () => config.keywords,
   addKeyword: addMonitorKeyword,
 });

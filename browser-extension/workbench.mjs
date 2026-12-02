@@ -403,6 +403,46 @@ export function createWorkbenchClient(apiBase = DEFAULT_API_BASE, fetchImpl = gl
     listModels() {
       return requestJson('/api/v1/models');
     },
+    createModel({
+      name,
+      category,
+      aliases = [],
+      keywords = [],
+      monitoring_enabled = false,
+      integration_status = 'not_connected',
+    }) {
+      return requestJson('/api/v1/models', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          category,
+          aliases,
+          keywords,
+          monitoring_enabled,
+          integration_status,
+        }),
+      });
+    },
+    opportunityDiscovery(days = 7) {
+      const query = new URLSearchParams({ days: String(days) });
+      return requestJson(`/api/v1/opportunity-discovery?${query}`, {
+        signal: AbortSignal.timeout(12_000),
+      });
+    },
+    explorePlan({ mode = 'all', max_keywords = 8, exclude_recent_hours = 6 } = {}) {
+      return requestJson('/api/v1/opportunity-discovery/explore-plan', {
+        method: 'POST',
+        body: JSON.stringify({ mode, max_keywords, exclude_recent_hours }),
+        signal: AbortSignal.timeout(12_000),
+      });
+    },
+    discoveryAiBrief({ days = 7, use_ai = true } = {}) {
+      return requestJson('/api/v1/opportunity-discovery/ai-brief', {
+        method: 'POST',
+        body: JSON.stringify({ days, use_ai }),
+        signal: AbortSignal.timeout(30_000),
+      });
+    },
     listModelDrafts(modelId) {
       return requestJson(`/api/v1/models/${encodeURIComponent(String(modelId))}/drafts`);
     },

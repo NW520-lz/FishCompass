@@ -12,11 +12,123 @@
         <img class="brand-icon" src="icons/icon32.png" alt="" width="24" height="24">
         <div class="header-text">
           <h1>闲鱼运营采集</h1>
-          <p class="subtitle">发现同行在售商品，跟踪公开热度</p>
+          <p class="subtitle">商机自动探索、同行机会与测款同步</p>
         </div>
       </header>
 
-      <section class="panel market-panel" aria-label="同行选品">
+      <nav class="popup-tabs" role="tablist" aria-label="功能切换">
+        <button
+          id="tab-discovery"
+          class="popup-tab"
+          type="button"
+          role="tab"
+          aria-selected="true"
+          aria-controls="discovery-panel"
+        >
+          商机探索
+        </button>
+        <button
+          id="tab-market"
+          class="popup-tab"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          aria-controls="market-panel"
+        >
+          同行机会
+        </button>
+      </nav>
+
+      <!-- Stage 3: Opportunity Discovery & Heat Radar -->
+      <section
+        id="discovery-panel"
+        class="panel discovery-panel"
+        role="tabpanel"
+        aria-labelledby="tab-discovery"
+      >
+        <div class="discovery-head">
+          <h2>商机探索</h2>
+          <div class="discovery-head-actions">
+            <button id="discovery-refresh" class="btn btn-ghost btn-xs" type="button">刷新雷达</button>
+            <button id="discovery-open-full" class="btn btn-ghost btn-xs" type="button">打开完整商机雷达</button>
+          </div>
+        </div>
+
+        <div class="discovery-controls-box">
+          <label class="field" for="discovery-mode">
+            <span>探索维度</span>
+            <select id="discovery-mode">
+              <option value="all">全量商机（模型+商业模式）</option>
+              <option value="models">仅探 AI 模型热度</option>
+              <option value="business_models">仅探 AI 商业模式（卖课/卖资料/代跑）</option>
+            </select>
+          </label>
+
+          <div class="discovery-btn-row">
+            <button id="discovery-start" class="btn btn-primary btn-compact" type="button">
+              开始自动探索商机
+            </button>
+            <button id="discovery-stop" class="btn btn-danger btn-compact" type="button" hidden>
+              停止探索
+            </button>
+          </div>
+
+          <label class="market-toggle">
+            <input id="discovery-auto-enabled" type="checkbox">
+            <span>每 6 小时自动巡航探索商机</span>
+          </label>
+
+          <p id="discovery-explore-status" class="explore-status" role="status" aria-live="polite" hidden></p>
+        </div>
+
+        <div id="discovery-summary" class="discovery-summary" aria-live="polite">
+          样本 — · 识别模型 — · 新机会模型 — · 商业模式 —
+        </div>
+
+        <div class="discovery-subtabs" role="tablist" aria-label="商机雷达视图">
+          <button
+            id="subtab-models"
+            class="subtab-pill"
+            type="button"
+            role="tab"
+            data-subtab="models"
+            aria-selected="true"
+          >
+            模型热度榜
+          </button>
+          <button
+            id="subtab-business"
+            class="subtab-pill"
+            type="button"
+            role="tab"
+            data-subtab="business"
+            aria-selected="false"
+          >
+            AI 商业模式
+          </button>
+          <button
+            id="subtab-rising"
+            class="subtab-pill"
+            type="button"
+            role="tab"
+            data-subtab="rising"
+            aria-selected="false"
+          >
+            增速最快
+          </button>
+        </div>
+
+        <p id="discovery-board-status" class="inline-note" role="status" aria-live="polite"></p>
+        <ul id="discovery-list" class="discovery-list"></ul>
+      </section>
+
+      <section
+        id="market-panel"
+        class="panel market-panel"
+        role="tabpanel"
+        aria-labelledby="tab-market"
+        hidden
+      >
         <div class="market-heading">
           <h2>同行机会</h2>
           <button id="market-refresh" class="btn btn-ghost btn-xs" type="button">刷新榜单</button>

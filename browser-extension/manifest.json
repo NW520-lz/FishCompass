@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FishCompass 闲鱼运营采集",
-  "version": "0.3.2",
-  "description": "自动采集闲鱼公开搜索和同行商品，查看选品机会，并同步自己的测款指标。",
+  "version": "0.4.0",
+  "description": "自动探索闲鱼 AI 商机与热度雷达，采集同行在售商品，并同步自己的测款指标。",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

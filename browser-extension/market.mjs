@@ -5,9 +5,22 @@ export const MARKET_ORIGINS = [
 ];
 export const MARKET_SETTINGS = 'marketSettings';
 export const MARKET_STATUS = 'marketStatus';
+export const EXPLORE_SETTINGS = 'exploreSettings';
+export const EXPLORE_STATUS = 'exploreStatus';
 export const MAX_KEYWORDS = 6;
 export const MAX_SELLERS = 4;
 export const MAX_MARKET_ITEMS = 120;
+const EXPLORE_MODES = new Set(['all', 'models', 'business_models']);
+export const DEFAULT_EXPLORE_SEEDS = [
+  { keyword: 'DeepSeek 教程', category: 'business_model', reason: 'AI 卖课与教程方向' },
+  { keyword: 'AI 提示词 资料', category: 'business_model', reason: 'AI 资料与提示词方向' },
+  { keyword: 'AI 视频代生成', category: 'business_model', reason: 'AI 代跑与定制出片方向' },
+  { keyword: 'ComfyUI 部署', category: 'business_model', reason: 'AI 工具部署与工作流方向' },
+  { keyword: 'Claude Code 接入', category: 'model', reason: '编程 Agent 热门模型' },
+  { keyword: '可灵 视频生成', category: 'model', reason: '视频生成热门模型' },
+  { keyword: 'Sora 视频', category: 'model', reason: '视频生成热门模型' },
+  { keyword: 'Cursor 配置', category: 'model', reason: 'AI 编程工具热门需求' },
+];
 const HOSTS = new Set(MARKET_ORIGINS.map((origin) => new URL(origin).hostname));
 
 export function parseMarketPage(value) {
@@ -93,4 +106,46 @@ export function mergeDetail(card, detail) {
     wants: detail.wants ?? card.wants,
     views: detail.views ?? card.views,
   };
+}
+
+export function normalizeExploreSettings(raw = {}) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const mode = typeof source.mode === 'string' && EXPLORE_MODES.has(source.mode) ? source.mode : 'all';
+  const parsedMax = typeof source.maxKeywords === 'string' && !source.maxKeywords.trim()
+    ? NaN
+    : Number(source.maxKeywords);
+  const maxKeywords = Number.isInteger(parsedMax) ? Math.min(20, Math.max(1, parsedMax)) : 6;
+  return {
+    enabled: Boolean(source.enabled),
+    mode,
+    maxKeywords,
+  };
+}
+
+export function buildExploreTargets(planKeywords = []) {
+  if (!Array.isArray(planKeywords)) return [];
+  const seen = new Set();
+  const targets = [];
+  for (const entry of planKeywords) {
+    const rawKeyword = typeof entry === 'string' ? entry : entry?.keyword;
+    if (typeof rawKeyword !== 'string') continue;
+    const keyword = rawKeyword.trim().normalize('NFKC').replace(/\s+/g, ' ');
+    if (!keyword || keyword.length > 100) continue;
+    const dedupeKey = keyword.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const category = typeof entry === 'object' && entry !== null && typeof entry.category === 'string' && entry.category
+      ? entry.category
+      : 'model';
+    const reason = typeof entry === 'object' && entry !== null && typeof entry.reason === 'string'
+      ? entry.reason
+      : '';
+    targets.push({
+      keyword,
+      category,
+      reason,
+      url: marketPageUrl({ kind: 'search', key: keyword }),
+    });
+  }
+  return targets;
 }

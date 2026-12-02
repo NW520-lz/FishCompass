@@ -446,3 +446,78 @@ test('createWorkbenchClient handles network failures and structured 422/409 back
     }
   );
 });
+
+test('createWorkbenchClient calls Stage 3 opportunity discovery and createModel endpoints with exact payloads', async () => {
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { ok: true, url };
+      },
+    };
+  };
+
+  const client = createWorkbenchClient(DEFAULT_API_BASE, mockFetch);
+
+  await client.opportunityDiscovery();
+  await client.opportunityDiscovery(14);
+  await client.explorePlan();
+  await client.explorePlan({ mode: 'business_models', max_keywords: 6, exclude_recent_hours: 12 });
+  await client.discoveryAiBrief();
+  await client.discoveryAiBrief({ days: 14, use_ai: false });
+  await client.createModel({
+    name: 'Kling 可灵',
+    category: 'video_generation',
+    aliases: ['可灵', 'kling'],
+    keywords: ['可灵 视频生成'],
+    monitoring_enabled: true,
+    integration_status: 'not_connected',
+  });
+
+  assert.equal(calls.length, 7);
+
+  assert.equal(calls[0].url, 'http://127.0.0.1:8000/api/v1/opportunity-discovery?days=7');
+  assert.equal(calls[0].init.credentials, 'omit');
+
+  assert.equal(calls[1].url, 'http://127.0.0.1:8000/api/v1/opportunity-discovery?days=14');
+
+  assert.equal(calls[2].url, 'http://127.0.0.1:8000/api/v1/opportunity-discovery/explore-plan');
+  assert.equal(calls[2].init.method, 'POST');
+  assert.equal(calls[2].init.credentials, 'omit');
+  assert.equal(calls[2].init.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(calls[2].init.body), {
+    mode: 'all',
+    max_keywords: 8,
+    exclude_recent_hours: 6,
+  });
+
+  assert.equal(calls[3].url, 'http://127.0.0.1:8000/api/v1/opportunity-discovery/explore-plan');
+  assert.deepEqual(JSON.parse(calls[3].init.body), {
+    mode: 'business_models',
+    max_keywords: 6,
+    exclude_recent_hours: 12,
+  });
+
+  assert.equal(calls[4].url, 'http://127.0.0.1:8000/api/v1/opportunity-discovery/ai-brief');
+  assert.equal(calls[4].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[4].init.body), { days: 7, use_ai: true });
+
+  assert.equal(calls[5].url, 'http://127.0.0.1:8000/api/v1/opportunity-discovery/ai-brief');
+  assert.deepEqual(JSON.parse(calls[5].init.body), { days: 14, use_ai: false });
+
+  assert.equal(calls[6].url, 'http://127.0.0.1:8000/api/v1/models');
+  assert.equal(calls[6].init.method, 'POST');
+  assert.equal(calls[6].init.credentials, 'omit');
+  assert.equal(calls[6].init.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(calls[6].init.body), {
+    name: 'Kling 可灵',
+    category: 'video_generation',
+    aliases: ['可灵', 'kling'],
+    keywords: ['可灵 视频生成'],
+    monitoring_enabled: true,
+    integration_status: 'not_connected',
+  });
+});
